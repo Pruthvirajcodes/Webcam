@@ -19,7 +19,7 @@ Quit Webcam before rebuilding. The script signs the app locally, so macOS may as
 
 ## Recording
 
-Webcam requests 1920 × 1080 at 30 fps when the camera offers it. It writes HEVC Main 10 video and mono AAC audio directly to MP4. At 1080p the targets are 1.2 Mbps for video and 96 kbps for sound, or about 10 MB per minute together. Actual size depends on the scene. QuickTime Player can play these files. Other players need HEVC Main 10 support.
+Webcam requests 1920 × 1080 at 30 fps when the camera offers it. It writes HEVC Main 10 video and mono AAC audio directly to MP4. At 1080p the targets are 1.1 Mbps for video and 96 kbps for sound, about 9 MB per minute together. Simple scenes can use considerably less. The bitrate target is an average, so a busy scene can exceed it. QuickTime Player can play these files. Other players need HEVC Main 10 support.
 
 ## Checks
 

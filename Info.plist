@@ -5,8 +5,8 @@
 <key>CFBundleIdentifier</key><string>local.codetorso.Webcam</string>
 <key>CFBundleName</key><string>Webcam</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2</string>
-<key>CFBundleShortVersionString</key><string>1.1</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSCameraUsageDescription</key><string>Show your webcam preview and record video when you press Record.</string>
 <key>NSMicrophoneUsageDescription</key><string>Include sound in your videos. Deny access to record silent video.</string>
