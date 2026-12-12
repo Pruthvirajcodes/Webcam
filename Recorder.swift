@@ -127,18 +127,27 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         guard let buffer = frame.imageBuffer else { throw CaptureError("Camera frame unavailable.") }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         let output = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        // Limit how much detail the encoder spends bits on in simple scenes.
+        // Keep a separate average bitrate target for noise and motion.
+        var compression: [String: Any] = [
+            AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel,
+            AVVideoAverageBitRateKey: max(500_000, width * height * 1_100_000 / (1920 * 1080)),
+            AVVideoMaxKeyFrameIntervalDurationKey: 10,
+            AVVideoExpectedSourceFrameRateKey: 30,
+            kVTCompressionPropertyKey_OutputBitDepth as String: 10,
+            kVTCompressionPropertyKey_MinAllowedFrameQP as String: 24,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String: false
+        ]
+        if #available(macOS 15, *) {
+            compression[kVTCompressionPropertyKey_SuggestedLookAheadFrameCount as String] = 16
+        }
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoEncoderSpecificationKey: [
                 kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
             ],
-            AVVideoCompressionPropertiesKey: [
-                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel,
-                AVVideoAverageBitRateKey: max(500_000, width * height * 1_200_000 / (1920 * 1080)),
-                AVVideoMaxKeyFrameIntervalDurationKey: 8,
-                AVVideoExpectedSourceFrameRateKey: 30
-            ]
+            AVVideoCompressionPropertiesKey: compression
         ]
         let v = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         v.expectsMediaDataInRealTime = true
