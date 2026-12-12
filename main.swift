@@ -81,6 +81,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var folder = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Webcam", isDirectory: true)
     var started: TimeInterval?
+    private var activity: NSObjectProtocol?
     var timer: Timer?
     var saving = false
     var quitting = false
@@ -171,6 +172,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !saving, !unavailable, !scene.shutter.isHidden else { return }
         reset?.cancel()
         if started == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Recording webcam")
             started = ProcessInfo.processInfo.systemUptime
             scene.clock.stringValue = "00:00"
             timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
@@ -189,6 +191,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func finished(_ result: Result<URL,Error>, _ missingAudio: Bool) {
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
         timer?.invalidate()
         started = nil
         saving = false

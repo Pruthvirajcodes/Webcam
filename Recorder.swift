@@ -17,7 +17,8 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var sound: AVAssetWriterInput?
     private var startTime: CMTime?
     private var gotSound = false
-    private var ready = false
+    private enum Signal { case starting, live, lost }
+    private var signal = Signal.starting
     private var lastFrame = ProcessInfo.processInfo.systemUptime
     private var pending: URL?
     private var hasMic = false
@@ -96,10 +97,11 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self else { return }
             let gap = ProcessInfo.processInfo.systemUptime - self.lastFrame
-            if gap >= (self.ready ? 3 : 8) {
-                self.ready = false
+            if gap >= (self.signal == .live ? 3 : 8) {
+                self.signal = .lost
                 self.stop()
                 self.onUnavailable("Camera signal lost. Reconnect the camera and reopen Webcam.")
+                return
             }
             self.checkSignal()
         }
@@ -182,7 +184,11 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         guard frame.dataReadiness == .ready, frame.presentationTimeStamp.isNumeric else { return }
         if videoFrame {
             lastFrame = ProcessInfo.processInfo.systemUptime
-            if !ready { ready = true; onReady(hasMic) }
+            if signal != .live {
+                if signal == .lost { checkSignal() }
+                signal = .live
+                onReady(hasMic)
+            }
         }
         if videoFrame, let url = pending {
             pending = nil
@@ -194,7 +200,7 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         if writer.status == .failed { stop(); return }
         // Absorb brief encoder stalls without indefinitely blocking the other track or Stop.
         if !track.isReadyForMoreMediaData {
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.05
+            let deadline = ProcessInfo.processInfo.systemUptime + (videoFrame ? 0.20 : 0.05)
             while !track.isReadyForMoreMediaData && ProcessInfo.processInfo.systemUptime < deadline {
                 Thread.sleep(forTimeInterval: 0.002)
             }
