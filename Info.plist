@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Webcam</string>
+<key>CFBundleIdentifier</key><string>local.codetorso.Webcam</string>
+<key>CFBundleName</key><string>Webcam</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSCameraUsageDescription</key><string>Show your webcam preview and record video when you press Record.</string>
+<key>NSMicrophoneUsageDescription</key><string>Include sound in your videos. Deny access to record silent video.</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleIconFile</key><string>Webcam</string>
+</dict></plist>

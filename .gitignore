@@ -1,0 +1,17 @@
+.DS_Store
+.build*
+.test.*
+.check/
+.bench*/
+.neon/
+*.app/
+*.mp4
+*.mov
+*.yuv
+*.m4a
+*.wav
+*.mkv
+*.webm
+*.png
+*.jpg
+NOTES.md
