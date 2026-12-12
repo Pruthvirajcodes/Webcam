@@ -16,12 +16,12 @@ ffmpeg -v error -i .check/source.mp4 -frames:v 1 -vf scale=720:-1 -threads 1 .ch
 ./Test "$@"
 movies=(.check/output/*.mp4(N))
 [[ ${#movies} == 1 ]]
-probe=$(ffprobe -v error -show_entries stream=codec_name,codec_tag_string,width,height,duration,nb_frames,bit_rate -show_entries format=size -of json "$movies[1]")
+probe=$(ffprobe -v error -show_entries stream=codec_name,codec_tag_string,profile,width,height,duration,nb_frames,bit_rate -show_entries format=size -of json "$movies[1]")
 echo "$probe"
 audio=1
 if [[ " $* " == *" --silent "* ]]; then audio=0; fi
 jq -e --argjson audio "$audio" '
-  (.streams[0] | .codec_tag_string == "hvc1" and .width == 1920 and .height == 1080 and .nb_frames == "360")
+  (.streams[0] | .codec_tag_string == "hvc1" and .profile == "Main 10" and .width == 1920 and .height == 1080 and .nb_frames == "360")
   and ([.streams[] | select(.codec_name == "aac" and (.duration | tonumber) > 11.9)] | length == $audio)
-  and (.format.size | tonumber) < 6000000' <<< "$probe"
+  and (.format.size | tonumber) < 2300000' <<< "$probe"
 ffmpeg -v error -xerror -threads 1 -i "$movies[1]" -f null -

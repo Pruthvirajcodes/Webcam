@@ -134,8 +134,9 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
             ],
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: max(650_000, width * height * 145 / 100),
-                AVVideoMaxKeyFrameIntervalDurationKey: 2,
+                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel,
+                AVVideoAverageBitRateKey: max(500_000, width * height * 1_200_000 / (1920 * 1080)),
+                AVVideoMaxKeyFrameIntervalDurationKey: 8,
                 AVVideoExpectedSourceFrameRateKey: 30
             ]
         ]
