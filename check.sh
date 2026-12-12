@@ -23,5 +23,5 @@ if [[ " $* " == *" --silent "* ]]; then audio=0; fi
 jq -e --argjson audio "$audio" '
   (.streams[0] | .codec_tag_string == "hvc1" and .profile == "Main 10" and .width == 1920 and .height == 1080 and .nb_frames == "360")
   and ([.streams[] | select(.codec_name == "aac" and (.duration | tonumber) > 11.9)] | length == $audio)
-  and (.format.size | tonumber) < 2300000' <<< "$probe"
+  and (.format.size | tonumber) < 1900000' <<< "$probe"
 ffmpeg -v error -xerror -threads 1 -i "$movies[1]" -f null -
