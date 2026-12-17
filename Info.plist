@@ -10,6 +10,7 @@
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSCameraUsageDescription</key><string>Show your webcam preview, take photos, and record video.</string>
 <key>NSMicrophoneUsageDescription</key><string>Include sound in your videos. Deny access to record silent video.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Show live captions and follow your teleprompter script. Speech stays on this Mac.</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>Webcam</string>
 </dict></plist>

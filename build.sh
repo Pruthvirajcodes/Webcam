@@ -7,7 +7,7 @@ app="$work/Webcam.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Webcam.iconset"
 cp Info.plist "$app/Contents/"
 swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -Osize -whole-module-optimization \
-  main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift \
+  main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift ScriptAligner.swift SpeechEngine.swift SpeechOverlay.swift \
   -o "$app/Contents/MacOS/Webcam"
 strip -x "$app/Contents/MacOS/Webcam"
 swift Icon.swift "$work/Webcam.iconset"

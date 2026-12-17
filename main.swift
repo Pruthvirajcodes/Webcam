@@ -5,6 +5,13 @@ final class RecordButton: NSButton {
     var mode: CaptureMode = .video { didSet { needsDisplay = true } }
     var recording = false { didSet { needsDisplay = true } }
 
+    // Space belongs to whatever text view has focus, like the script editor.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let window, window.isKeyWindow, !(NSApp.keyWindow?.firstResponder is NSText),
+              !(window.firstResponder is NSText) else { return false }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let outer = NSBezierPath(ovalIn: bounds.insetBy(dx: 3, dy: 3))
         NSColor.black.withAlphaComponent(0.32).setFill()
@@ -34,6 +41,11 @@ final class Scene: NSView {
     let photoModeButton = NSButton()
     let folder = NSButton()
     let settingsButton = NSButton()
+    let overlayButton = NSButton()
+    let scriptButton = NSButton()
+    private(set) var overlay: SpeechOverlayView?
+    /// Teleprompter keys (R, ← and →). Returns false to pass the key on.
+    var onKey: (NSEvent) -> Bool = { _ in false }
     let clock = NSTextField(labelWithString: "00:00")
     let message = NSTextField(wrappingLabelWithString: "Starting camera…")
     let muted = NSTextField(labelWithString: "No mic")
@@ -68,6 +80,9 @@ final class Scene: NSView {
         configureSymbolButton(settingsButton, symbol: "gearshape", size: 18, tip: "Settings (⌘,)", a11y: "Settings")
         configureSymbolButton(videoModeButton, symbol: "video.fill", size: 16, tip: "Video mode (⌘1)", a11y: "Video mode")
         configureSymbolButton(photoModeButton, symbol: "camera.fill", size: 16, tip: "Photo mode (⌘2)", a11y: "Photo mode")
+        configureSymbolButton(overlayButton, symbol: "captions.bubble", size: 17, tip: "Live captions and teleprompter", a11y: "Speech overlay")
+        configureSymbolButton(scriptButton, symbol: "doc.text", size: 16, tip: "Edit script (⌘E)", a11y: "Edit script")
+        scriptButton.isHidden = true
 
         shutter.isBordered = false
         shutter.title = ""
@@ -88,6 +103,34 @@ final class Scene: NSView {
         button.toolTip = tip
         button.setAccessibilityLabel(a11y)
         addSubview(button)
+    }
+
+    func install(overlay view: SpeechOverlayView) {
+        overlay = view
+        layer?.insertSublayer(view.scrim, above: shade)
+        addSubview(view)
+        needsLayout = true
+    }
+
+    func updateOverlayButtons(mode: OverlayMode) {
+        let symbol: String
+        switch mode {
+        case .off, .captions: symbol = "captions.bubble"
+        case .teleprompter: symbol = "text.line.first.and.arrowtriangle.forward"
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Speech overlay")
+            ?? NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: "Speech overlay")
+        overlayButton.image = image?.withSymbolConfiguration(.init(pointSize: 17, weight: .medium))
+        overlayButton.contentTintColor = mode == .off ? NSColor.white.withAlphaComponent(0.4) : .white
+        overlayButton.setAccessibilityValue(mode == .off ? "Off" : (mode == .captions ? "Live captions" : "Teleprompter"))
+        scriptButton.isHidden = mode != .teleprompter
+        needsLayout = true
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if !onKey(event) { super.keyDown(with: event) }
     }
 
     func updateModeButtons(mode: CaptureMode, enabled: Bool) {
@@ -115,6 +158,9 @@ final class Scene: NSView {
         preview.frame = bounds
         flashLayer.frame = bounds
         shade.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 110)
+        let top = NSRect(x: 0, y: bounds.maxY - SpeechOverlayView.height, width: bounds.width, height: SpeechOverlayView.height)
+        overlay?.scrim.frame = top
+        overlay?.frame = top
         CATransaction.commit()
 
         shutter.frame = NSRect(x: bounds.midX - 28, y: 17, width: 56, height: 56)
@@ -122,7 +168,12 @@ final class Scene: NSView {
         photoModeButton.frame = NSRect(x: bounds.midX + 44, y: 27, width: 34, height: 36)
 
         folder.frame = NSRect(x: 14, y: 25, width: 38, height: 40)
-        muted.frame = NSRect(x: 54, y: 36, width: 56, height: 18)
+        overlayButton.frame = NSRect(x: 52, y: 27, width: 34, height: 36)
+        scriptButton.frame = NSRect(x: 86, y: 27, width: 34, height: 36)
+        muted.frame = NSRect(x: scriptButton.isHidden ? 88 : 122, y: 36, width: 56, height: 18)
+        if muted.frame.maxX > videoModeButton.frame.minX - 4 {
+            muted.frame = NSRect(x: 14, y: 72, width: 56, height: 18)
+        }
 
         settingsButton.frame = NSRect(x: bounds.maxX - 52, y: 25, width: 38, height: 40)
         clock.frame = NSRect(x: bounds.maxX - 210, y: 35, width: 152, height: 20)
@@ -135,10 +186,12 @@ final class SettingsViewController: NSViewController {
     private let shrinker: Shrinker
     private let onDeviceChange: () -> Void
     private let onFolderChange: () -> Void
+    private let onSpeechChange: () -> Void
 
     private let cameraPopup = NSPopUpButton()
     private let micPopup = NSPopUpButton()
     private let qualityPopup = NSPopUpButton()
+    private let speechPopup = NSPopUpButton()
     private let folderButton = NSButton()
     private let cliButton = NSButton()
 
@@ -146,11 +199,13 @@ final class SettingsViewController: NSViewController {
     private var micIDs: [String] = []
     private var qualityPresets: [QualityPreset] = []
 
-    init(settings: AppSettings, shrinker: Shrinker, onDeviceChange: @escaping () -> Void, onFolderChange: @escaping () -> Void) {
+    init(settings: AppSettings, shrinker: Shrinker, onDeviceChange: @escaping () -> Void, onFolderChange: @escaping () -> Void,
+         onSpeechChange: @escaping () -> Void) {
         self.settings = settings
         self.shrinker = shrinker
         self.onDeviceChange = onDeviceChange
         self.onFolderChange = onFolderChange
+        self.onSpeechChange = onSpeechChange
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -172,6 +227,8 @@ final class SettingsViewController: NSViewController {
         micPopup.action = #selector(micChanged)
         qualityPopup.target = self
         qualityPopup.action = #selector(qualityChanged)
+        speechPopup.target = self
+        speechPopup.action = #selector(speechChanged)
 
         folderButton.bezelStyle = .rounded
         folderButton.target = self
@@ -185,6 +242,7 @@ final class SettingsViewController: NSViewController {
             [makeLabel("Camera"), cameraPopup],
             [makeLabel("Microphone"), micPopup],
             [makeLabel("Quality"), qualityPopup],
+            [makeLabel("Speech"), speechPopup],
             [makeLabel("Save to"), folderButton],
             [makeLabel("CLI Tool"), cliButton]
         ])
@@ -248,6 +306,10 @@ final class SettingsViewController: NSViewController {
             qualityPopup.selectItem(at: qualityPresets.firstIndex(of: .balanced) ?? 0)
         }
 
+        speechPopup.removeAllItems()
+        for locale in AppSettings.speechLocales { speechPopup.addItem(withTitle: locale.name) }
+        speechPopup.selectItem(at: AppSettings.speechLocales.firstIndex { $0.id == settings.speechLocale } ?? 0)
+
         let folderPath = (settings.saveFolder.path as NSString).abbreviatingWithTildeInPath
         folderButton.title = folderPath
 
@@ -280,6 +342,13 @@ final class SettingsViewController: NSViewController {
         settings.quality = qualityPresets[idx]
     }
 
+    @objc private func speechChanged() {
+        let idx = speechPopup.indexOfSelectedItem
+        guard AppSettings.speechLocales.indices.contains(idx) else { return }
+        settings.speechLocale = AppSettings.speechLocales[idx].id
+        onSpeechChange()
+    }
+
     @objc private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -310,11 +379,13 @@ final class SettingsViewController: NSViewController {
     }
 }
 
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let settings = AppSettings()
     let recorder = Recorder()
     let shrinker = Shrinker(detectSynchronously: false)
     lazy var scene = Scene(session: recorder.session)
+    lazy var speech = SpeechOverlayController(recorder: recorder, settings: settings)
+    private var scriptPopover: NSPopover?
     var window: NSWindow!
     var folder: URL = AppSettings.defaultFolder
     var mode: CaptureMode = .video
@@ -354,6 +425,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         modeMenu.addItem(withTitle: "Video", action: #selector(selectVideoMode), keyEquivalent: "1")
         modeMenu.addItem(withTitle: "Photo", action: #selector(selectPhotoMode), keyEquivalent: "2")
         menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = modeMenu
+
+        let speechMenu = NSMenu(title: "Speech")
+        speechMenu.addItem(withTitle: "Off", action: #selector(selectOverlayOff), keyEquivalent: "0")
+        speechMenu.addItem(withTitle: "Live Captions", action: #selector(selectCaptions), keyEquivalent: "3")
+        speechMenu.addItem(withTitle: "Teleprompter", action: #selector(selectTeleprompter), keyEquivalent: "4")
+        speechMenu.addItem(.separator())
+        speechMenu.addItem(withTitle: "Edit Script…", action: #selector(editScript), keyEquivalent: "e")
+        let paste = speechMenu.addItem(withTitle: "Paste Script", action: #selector(pasteScript), keyEquivalent: "v")
+        paste.keyEquivalentModifierMask = [.command, .option]
+        speechMenu.addItem(withTitle: "Restart Script", action: #selector(restartScript), keyEquivalent: "r")
+        speechMenu.addItem(withTitle: "Previous Word", action: #selector(previousWord), keyEquivalent: "[")
+        speechMenu.addItem(withTitle: "Next Word", action: #selector(nextWord), keyEquivalent: "]")
+        menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = speechMenu
+
+        // Text editing shortcuts for the script editor.
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        menu.insertItem(withTitle: "", action: nil, keyEquivalent: "", at: 2).submenu = editMenu
         NSApp.mainMenu = menu
 
         window = NSWindow(contentRect: scene.bounds, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -378,15 +473,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scene.videoModeButton.action = #selector(selectVideoMode)
         scene.photoModeButton.target = self
         scene.photoModeButton.action = #selector(selectPhotoMode)
+        scene.overlayButton.target = self
+        scene.overlayButton.action = #selector(showOverlayMenu)
+        scene.scriptButton.target = self
+        scene.scriptButton.action = #selector(editScript)
+        scene.install(overlay: speech.view)
+        scene.onKey = { [weak self] event in self?.teleprompterKey(event) ?? false }
         applyModeUI()
+        applyOverlayUI()
 
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(scene)
         NSApp.activate(ignoringOtherApps: true)
 
         recorder.onReady = { mic in DispatchQueue.main.async {
             self.unavailable = false
             self.scene.message.isHidden = true
             self.scene.muted.isHidden = mic
+            self.speech.micAvailable = mic
             self.updateButton()
         } }
         recorder.onUnavailable = { reason in DispatchQueue.main.async {
@@ -399,6 +503,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.finished(result, noAudio)
         } }
         #if CHECK
+        speech.engineEnabled = false
         runCheck(self)
         #else
         authorize(.video) { allowed in
@@ -409,6 +514,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.authorize(.audio) { mic in
                 self.micAuthorized = mic
                 self.configureDevices()
+                self.speech.apply()
             }
         }
         #endif
@@ -443,6 +549,101 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         applyModeUI()
     }
 
+    // MARK: Speech overlay
+
+    func applyOverlayUI() {
+        scene.updateOverlayButtons(mode: speech.mode)
+    }
+
+    func setOverlay(_ mode: OverlayMode) {
+        speech.setMode(mode)
+        if mode != .teleprompter { scriptPopover?.performClose(nil) }
+        applyOverlayUI()
+    }
+
+    @objc func selectOverlayOff() { setOverlay(.off) }
+    @objc func selectCaptions() { setOverlay(speech.mode == .captions ? .off : .captions) }
+    @objc func selectTeleprompter() { setOverlay(speech.mode == .teleprompter ? .off : .teleprompter) }
+
+    @objc func showOverlayMenu() {
+        let menu = NSMenu()
+        for (title, mode, key) in [("Off", OverlayMode.off, "0"), ("Live Captions", .captions, "3"), ("Teleprompter", .teleprompter, "4")] {
+            let item = menu.addItem(withTitle: title, action: #selector(pickOverlay(_:)), keyEquivalent: key)
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = speech.mode == mode ? .on : .off
+        }
+        menu.addItem(.separator())
+        let edit = menu.addItem(withTitle: "Edit Script…", action: #selector(editScript), keyEquivalent: "e")
+        edit.target = self
+        let button = scene.overlayButton
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 6), in: button)
+    }
+
+    @objc private func pickOverlay(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let mode = OverlayMode(rawValue: raw) else { return }
+        setOverlay(mode)
+    }
+
+    @objc func editScript() {
+        if let pop = scriptPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        if speech.mode != .teleprompter { setOverlay(.teleprompter) }
+        popover?.performClose(nil)
+        let editor = ScriptEditorViewController(
+            text: speech.script,
+            onChange: { [weak self] text in self?.speech.setScript(text) },
+            onRestart: { [weak self] in self?.speech.resetScript() }
+        )
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = editor
+        editor.onDone = { [weak pop] in pop?.performClose(nil) }
+        scriptPopover = pop
+        scene.layoutSubtreeIfNeeded()
+        let anchor = scene.scriptButton.isHidden ? scene.overlayButton : scene.scriptButton
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+    }
+
+    @objc func pasteScript() {
+        guard let text = NSPasteboard.general.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { NSSound.beep(); return }
+        if speech.mode != .teleprompter { setOverlay(.teleprompter) }
+        if let editor = scriptPopover?.contentViewController as? ScriptEditorViewController, scriptPopover?.isShown == true {
+            editor.textView.string = text
+        }
+        speech.setScript(text)
+    }
+
+    @objc func restartScript() { speech.resetScript() }
+    @objc func previousWord() { speech.step(-1) }
+    @objc func nextWord() { speech.step(1) }
+
+    func teleprompterKey(_ event: NSEvent) -> Bool {
+        guard speech.mode == .teleprompter,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        switch event.keyCode {
+        case 15: speech.resetScript()           // R
+        case 123: speech.step(-1)               // ←
+        case 124: speech.step(1)                // →
+        default: return false
+        }
+        return true
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(selectOverlayOff)?: item.state = speech.mode == .off ? .on : .off
+        case #selector(selectCaptions)?: item.state = speech.mode == .captions ? .on : .off
+        case #selector(selectTeleprompter)?: item.state = speech.mode == .teleprompter ? .on : .off
+        case #selector(restartScript)?, #selector(previousWord)?, #selector(nextWord)?: return speech.mode == .teleprompter
+        default: break
+        }
+        return true
+    }
+
     func applyModeUI() {
         scene.shutter.mode = mode
         scene.updateModeButtons(mode: mode, enabled: started == nil && !saving)
@@ -466,6 +667,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func toggleSettings() {
         guard started == nil, !saving else { return }
+        scriptPopover?.performClose(nil)
         if let pop = popover, pop.isShown {
             pop.performClose(nil)
             return
@@ -477,7 +679,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onFolderChange: { [weak self] in
                 guard let self else { return }
                 self.folder = self.settings.saveFolder
-            }
+            },
+            onSpeechChange: { [weak self] in self?.speech.restartEngine() }
         )
         settingsVC = vc
         if vc.isViewLoaded { vc.refresh() }
@@ -639,6 +842,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         NSApp.terminate(nil)
         return false
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        speech.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

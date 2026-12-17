@@ -6,6 +6,12 @@ enum CaptureMode: String {
     case photo
 }
 
+enum OverlayMode: String {
+    case off
+    case captions
+    case teleprompter
+}
+
 enum QualityPreset: String, CaseIterable {
     case small
     case balanced
@@ -107,6 +113,38 @@ final class AppSettings {
         get { defaults.string(forKey: "micID") ?? "" }
         set { defaults.set(newValue, forKey: "micID") }
     }
+
+    var overlayMode: OverlayMode {
+        get { OverlayMode(rawValue: defaults.string(forKey: "overlayMode") ?? "") ?? .off }
+        set { defaults.set(newValue.rawValue, forKey: "overlayMode") }
+    }
+
+    /// Empty string means the system English locale, or US English.
+    var speechLocale: String {
+        get { defaults.string(forKey: "speechLocale") ?? "" }
+        set { defaults.set(newValue, forKey: "speechLocale") }
+    }
+
+    /// Teleprompter script. Falls back to a short sample so the mode works right away.
+    var script: String {
+        get {
+            let s = defaults.string(forKey: "script") ?? ""
+            return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.sampleScript : s
+        }
+        set { defaults.set(newValue, forKey: "script") }
+    }
+
+    static let sampleScript = """
+    Hi, I'm recording this with Webcam. The next word to say lights up right under the camera, so my eyes stay near the lens.
+
+    If I skip a word or stumble, it keeps my place. Press R to start over.
+    """
+
+    static let speechLocales: [(id: String, name: String)] = [
+        ("", "Automatic"), ("en_US", "English (US)"), ("en_GB", "English (UK)"), ("en_IN", "English (India)"),
+        ("en_AU", "English (Australia)"), ("en_CA", "English (Canada)"), ("en_IE", "English (Ireland)"),
+        ("en_NZ", "English (New Zealand)"), ("en_SG", "English (Singapore)"), ("en_ZA", "English (South Africa)")
+    ]
 
     var saveFolder: URL {
         get {

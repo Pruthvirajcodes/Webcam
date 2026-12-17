@@ -28,6 +28,19 @@ The following checks use FFmpeg, ffprobe and jq. They feed synthetic footage thr
 ./check.sh --silent --quit
 ```
 
+## Speech
+
+Live Captions (⌘3) and Teleprompter (⌘4) transcribe the microphone on the Mac. Nothing leaves it. On macOS 26 and later Webcam uses SpeechAnalyzer. Earlier systems, or a failed SpeechAnalyzer start, use SFSpeechRecognizer with on-device recognition. With both modes off, no speech engine runs.
+
+The teleprompter follows your voice through the script in `ScriptAligner.swift`. It is pure and deterministic, so it is tested without audio.
+
+```sh
+./check.sh --speech     # aligner cases, then `say` audio through both engines
+./check.sh --overlay    # the overlay in the real app, with synthetic events and `say` audio
+```
+
+Set `WEBCAM_SHOTS=/some/dir` to save overlay screenshots from `--overlay`.
+
 To compare the current writer with the original, use a local 1080p30 MP4 and an FFmpeg build with libvmaf. The original source comes from commit `9b49a1f`, so use a full clone.
 
 ```sh

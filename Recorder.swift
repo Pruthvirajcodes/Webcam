@@ -40,6 +40,9 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     var onReady: (Bool) -> Void = { _ in }
     var onFinish: (Result<URL, Error>, Bool) -> Void = { _, _ in }
     var onUnavailable: (String) -> Void = { _ in }
+    /// Sees every microphone buffer on `queue`, before the writer. Must return at once.
+    /// Set and clear it on `queue`.
+    var audioTap: ((CMSampleBuffer) -> Void)?
 
     static func videoDevices() -> [AVCaptureDevice] {
         var types: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera, .external]
@@ -334,6 +337,7 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 onReady(hasMic)
             }
         }
+        if !videoFrame { audioTap?(frame) }
         if videoFrame, let job = pending {
             pending = nil
             do { try start(job.url, quality: job.quality, frame: frame) }
