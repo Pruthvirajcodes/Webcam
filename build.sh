@@ -6,7 +6,9 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Webcam.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Webcam.iconset"
 cp Info.plist "$app/Contents/"
-swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -Osize -whole-module-optimization main.swift Recorder.swift -o "$app/Contents/MacOS/Webcam"
+swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -Osize -whole-module-optimization \
+  main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift \
+  -o "$app/Contents/MacOS/Webcam"
 strip -x "$app/Contents/MacOS/Webcam"
 swift Icon.swift "$work/Webcam.iconset"
 iconutil -c icns "$work/Webcam.iconset" -o "$app/Contents/Resources/Webcam.icns"
