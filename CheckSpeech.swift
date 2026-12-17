@@ -3,8 +3,8 @@ import CoreMedia
 import Speech
 
 // ./check.sh --speech
-// Unit checks for ScriptAligner, then real on-device transcription of `say` audio fed as
-// capture-style CMSampleBuffers through SpeechEngine.
+// Unit & adversarial checks for ScriptAligner, SpeechOverlap, and RMS level,
+// then real 1x-speed on-device transcription & latency benchmarks through SpeechEngine.
 
 var failures = 0
 var passes = 0
@@ -59,6 +59,9 @@ func checkAligner() {
     // Mid-word: after "do" the cursor still rests on "don't".
     a = aligner("I don't know", [.volatile("I do")])
     expect(next(a) == "don't", "inside contraction", next(a))
+    // Apostrophe-sensitive contractions do not clobber real words.
+    a = aligner("We'll do well and I'll feel ill", [.volatile("we will do well and i will feel ill")])
+    expect(a.isComplete, "apostrophe contractions vs real words", next(a))
 
     // ASR slips: typos, homophones, numbers, split and joined words.
     a = aligner("Their new camera records beautiful footage", [.volatile("there knew camara records beautifull")])
@@ -172,10 +175,173 @@ func checkAligner() {
     expect(aligner(s, events).position == aligner(s, events).position, "deterministic")
 }
 
+func checkAdversarialAligner() {
+    // 1. Spoken numbers, years, currencies, decimals, ordinals, and alphanumeric compounds.
+    var a = aligner("In 2026 we ship version 3.5 for $20 today", [.volatile("in twenty twenty six we ship version three point five for twenty dollars")])
+    expect(next(a) == "today", "year+decimal+currency (twenty twenty six)", next(a))
+
+    a = aligner("In 2026 we launch", [.volatile("in two thousand twenty six we launch")])
+    expect(a.isComplete, "year spoken two thousand twenty six", next(a))
+
+    a = aligner("In 2026 we launch", [.volatile("in two thousand and twenty six we launch")])
+    expect(a.isComplete, "year spoken two thousand and twenty six", next(a))
+
+    a = aligner("It is 100x faster than before", [.volatile("it is one hundred x faster")])
+    expect(next(a) == "than", "100x spoken one hundred x", next(a))
+
+    a = aligner("It is 100x faster than before", [.volatile("it is a hundred x faster")])
+    expect(next(a) == "than", "100x spoken a hundred x", next(a))
+
+    a = aligner("It is 100x faster than before", [.volatile("it is a hundred times faster")])
+    expect(next(a) == "than", "100x spoken a hundred times", next(a))
+
+    a = aligner("Over 1,500 creators paid $3.50 for 4K 1080p video", [.volatile("over fifteen hundred creators paid three dollars and fifty cents for four k ten eighty p")])
+    expect(next(a) == "video", "1,500 + $3.50 + 4K + 1080p", next(a))
+
+    a = aligner("It costs $3.50 today", [.volatile("it costs three fifty today")])
+    expect(a.isComplete, "$3.50 spoken three fifty", next(a))
+
+    a = aligner("Our 1st, 2nd, 3rd, and 21st users grew 42% in 99 days", [.volatile("our first second third and twenty first users grew forty two percent in ninety nine days")])
+    expect(a.isComplete, "ordinals + percentages + two-digit numbers", next(a))
+
+    a = aligner("We raised $1.5M in the 90s", [.volatile("we raised one point five million dollars in the nineties")])
+    expect(a.isComplete, "$1.5M + decade", next(a))
+
+    // 2. Acronyms and technical terms (multi-token join in both directions).
+    a = aligner("The API on macOS powers AI tools in C++", [.volatile("the a p i on mac o s powers a i tools in c plus plus")])
+    expect(a.isComplete, "acronyms API/macOS/AI/C++ spoken spaced", next(a))
+
+    a = aligner("Our A.P.I. and A.I. stack runs on Mac O S", [.volatile("our api and ai stack runs on macos")])
+    expect(a.isComplete, "spaced script acronyms spoken joined", next(a))
+
+    // 3. Partial prefix matching on live volatile tail.
+    a = aligner("The transcriber follows teleprompter scripts", [.volatile("the transcrib")])
+    expect(next(a) == "follows", "partial prefix transcrib → transcriber", next(a))
+
+    a = aligner("The transcriber follows teleprompter scripts", [.volatile("the transcribe")])
+    expect(next(a) == "follows", "partial silent-e transcribe → transcriber", next(a))
+
+    a = aligner("The transcriber follows teleprompter scripts", [.volatile("the transcriber follows tele pro")])
+    expect(next(a) == "scripts", "2-token partial prefix tele pro → teleprompter", next(a))
+
+    // 4. Backwards retake / sentence restart detection.
+    let retakeScript = "Welcome to the studio. Today we are building a super fast camera app for macOS."
+    // Case A: speaker gets mid-sentence, pauses (commit), then restarts the sentence.
+    a = aligner(retakeScript, [
+        .final("Welcome to the studio. Today we are building a super fast"),
+        .volatile("wait let me say that again today we are")
+    ])
+    expect(next(a) == "building", "retake snaps back after commit", next(a))
+    a.preview("wait let me say that again today we are building a super fast camera")
+    expect(next(a) == "app", "retake resumes smoothly", next(a))
+
+    // Case B: fast 2-word sentence-start retake ("Welcome to..." snaps back immediately).
+    a = aligner(retakeScript, [
+        .final("Welcome to the studio. Today we are building"),
+        .volatile("Welcome to")
+    ])
+    expect(next(a) == "the", "2-word sentence-start retake snaps immediately", next(a))
+
+    // Case C: mid-utterance stumble + restart inside a single volatile string.
+    a = aligner(retakeScript, [
+        .volatile("welcome to the studio today we are building a super sorry today we are building")
+    ])
+    expect(next(a) == "a", "mid-utterance stumble retake", next(a))
+
+    // Case D: repeated chorus must NOT snap back to verse 1 when repeating the tail of verse 2.
+    let chorus = "First we set up the camera on a tripod. First we set up the lights on a stand."
+    a = aligner(chorus, [
+        .final("First we set up the camera on a tripod. First we set up"),
+        .volatile("first we set up")
+    ])
+    expect(next(a) == "the" && a.nextWord == 13, "repeated chorus holds on verse 2", "\(a.nextWord) \(next(a))")
+
+    // 5. Off-script ad-lib recovery: hold steady during ad-lib, snap back within 2 words on rejoin.
+    let adlibScript = "Welcome to the demo. Today we built a fast camera app for macOS. Next we show live captions and voice tracking."
+    a = aligner(adlibScript, [
+        .final("Welcome to the demo."),
+        .volatile("by the way before I forget don't forget to subscribe and hit like because I built something cool earlier")
+    ])
+    expect(next(a) == "Today", "ad-lib does not drift cursor on stray word", next(a))
+
+    // Rejoin right where we paused:
+    a.preview("by the way before I forget don't forget to subscribe and hit like because I built something cool earlier today we")
+    expect(next(a) == "built", "ad-lib rejoins at pause point", next(a))
+
+    // Ad-lib then skip ahead and rejoin within 2 distinctive words ("live captions"):
+    a = aligner(adlibScript, [
+        .final("Welcome to the demo."),
+        .volatile("quick side note everyone thanks for watching anyway live captions")
+    ])
+    expect(next(a) == "and", "ad-lib rejoins ahead within 2 strong words", next(a))
+
+    // 6. 200 WPM rapid speech simulation (60-word script fed in tiny 1-2 word volatile bursts + commits).
+    let rapidScript = "Every creator knows the awkward pause when you glance away from the camera lens to read your notes. " +
+        "Instead of a separate monitor, Webcam places the next word directly beneath your lens and follows your voice in real time. " +
+        "Even when you speak quickly, skip filler words, or mention 2026 specs like 1080p and macOS Metal, the cursor stays locked."
+    a = ScriptAligner(script: rapidScript)
+    let spokenStream = [
+        "every", "every creator", "every creator knows the", "every creator knows the awkward pause",
+        "every creator knows the awkward pause when you glance away from the camera lens to read your notes"
+    ]
+    for s in spokenStream { a.preview(s) }
+    a.commit(spokenStream.last!)
+    expect(next(a) == "Instead", "rapid 200 WPM sentence 1", next(a))
+    a.preview("instead of a separate monitor webcam places the next word directly beneath your lens")
+    a.commit("instead of a separate monitor webcam places the next word directly beneath your lens and follows your voice in realtime")
+    expect(next(a) == "Even", "rapid 200 WPM sentence 2", next(a))
+    a.commit("even when you speak quickly skip filler words or mention twenty twenty six specs like ten eighty p and mac o s metal the cursor stays locked")
+    expect(a.isComplete, "rapid 200 WPM completes 100%", next(a))
+
+    // 7. Smart upcoming vocabulary extraction.
+    let vocabScript = "Welcome to the show. Today SpeechAnalyzer and CoreMedia stream AVFoundation buffers into SwiftUI on macOS with Metal, 4K, 100x speed, and Kubernetes on a Mac mini."
+    var va = ScriptAligner(script: vocabScript)
+    let ctx = va.upcomingContextStrings(limit: 20)
+    let ctxLower = Set(ctx.map { $0.lowercased() })
+    expect(ctx.count <= 20 && ctx.count >= 8, "upcomingContextStrings respects limit", "\(ctx.count)")
+    expect(ctxLower.contains("speechanalyzer"), "extracts SpeechAnalyzer", "\(ctx)")
+    expect(ctxLower.contains("coremedia"), "extracts CoreMedia", "\(ctx)")
+    expect(ctxLower.contains("swiftui"), "extracts SwiftUI", "\(ctx)")
+    expect(ctxLower.contains("macos"), "extracts macOS", "\(ctx)")
+    expect(ctxLower.contains("kubernetes"), "extracts Kubernetes", "\(ctx)")
+    expect(ctxLower.contains("100x") && ctxLower.contains("4k"), "extracts alphanumeric terms", "\(ctx)")
+    expect(!ctxLower.contains("the") && !ctxLower.contains("and") && !ctxLower.contains("into"), "excludes stopwords", "\(ctx)")
+    // Advancing slides the window cleanly.
+    va.commit("Welcome to the show. Today SpeechAnalyzer and CoreMedia stream AVFoundation buffers into SwiftUI")
+    let ctxLater = Set(va.upcomingContextStrings(limit: 10).map { $0.lowercased() })
+    expect(ctxLater.contains("kubernetes") && ctxLater.contains("macos"), "upcomingContextStrings tracks cursor", "\(ctxLater)")
+}
+
+func checkOverlapDedupe() {
+    // Exact overlap.
+    expect(SpeechOverlap.stripOverlap(committed: "testing live captions on a quiet Mac mini",
+                                      incoming: "a quiet Mac mini and the teleprompter") == "and the teleprompter",
+           "overlap exact")
+    // Punctuation & case differences across the task boundary.
+    expect(SpeechOverlap.stripOverlap(committed: "on a quiet Mac mini,",
+                                      incoming: "Quiet mac mini and the teleprompter") == "and the teleprompter",
+           "overlap punctuation/case")
+    // 1-word ASR mismatch inside a longer overlap.
+    expect(SpeechOverlap.stripOverlap(committed: "we are testing live captions on a quiet Mac mini",
+                                      incoming: "testing live caption on a quiet Mac mini right now") == "right now",
+           "overlap fuzzy slip")
+    // Trailing single-token stutter jitter on committed tail.
+    expect(SpeechOverlap.stripOverlap(committed: "on a quiet Mac mini uh",
+                                      incoming: "quiet Mac mini and the rest") == "and the rest",
+           "overlap trailing jitter")
+    // Disjoint utterances: nothing stripped.
+    expect(SpeechOverlap.stripOverlap(committed: "first sentence ends here",
+                                      incoming: "completely different words now") == "completely different words now",
+           "overlap disjoint")
+    // Full containment: everything stripped.
+    expect(SpeechOverlap.stripOverlap(committed: "hello world right now",
+                                      incoming: "world right now").isEmpty,
+           "overlap full containment")
+}
+
 // MARK: - Audio
 
 func sampleBuffers(_ url: URL, frames: AVAudioFrameCount = 1024) throws -> [CMSampleBuffer] {
-    // Read in the file's own sample layout so the converter sees varied capture-like formats.
     let format = try AVAudioFile(forReading: url).fileFormat
     let reader = try AVAudioFile(forReading: url, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
     var out: [CMSampleBuffer] = []
@@ -228,63 +394,132 @@ func spin(_ seconds: Double, until done: () -> Bool = { false }) {
     }
 }
 
-func checkConverter(_ url: URL) throws {
+func checkConverterAndRMS(_ url: URL) throws {
     let samples = try sampleBuffers(url)
     let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     let converter = PCMConverter(outputFormat: target)
     var frames = 0
     var inFrames = 0
+    var peakRMS: Float = 0
     for s in samples {
         inFrames += s.numSamples
+        peakRMS = max(peakRMS, SpeechEngine.rmsLevel(of: s))
         if let out = converter.convert(s) {
             expect(out.format == target, "converter format")
             frames += Int(out.frameLength)
         }
     }
+    let quiet = try silence(like: samples[0], seconds: 0.1)
+    let silenceRMS = quiet.map { SpeechEngine.rmsLevel(of: $0) }.max() ?? 1
     let inputFormat = AVAudioFormat(cmAudioFormatDescription: samples[0].formatDescription!)
     let expected = Double(inFrames) * 16000 / inputFormat.sampleRate
-    print(String(format: "converter %@ %.0f Hz %d ch %@ → %d frames (expected ≈ %.0f)", url.lastPathComponent,
-                 inputFormat.sampleRate, inputFormat.channelCount, inputFormat.isInterleaved ? "interleaved" : "planar", frames, expected))
+    print(String(format: "converter %@ %.0f Hz %d ch %@ → %d frames (expected ≈ %.0f) | peakRMS %.2f silenceRMS %.2f",
+                 url.lastPathComponent, inputFormat.sampleRate, inputFormat.channelCount,
+                 inputFormat.isInterleaved ? "interleaved" : "planar", frames, expected, peakRMS, silenceRMS))
     expect(abs(Double(frames) - expected) < 1200, "converter frame count", "\(frames) vs \(expected)")
+    expect(peakRMS > 0.25 && silenceRMS == 0, "rmsLevel speech > silence", "peak=\(peakRMS) silence=\(silenceRMS)")
+}
+
+/// Offline ground-truth word-end timestamps from the audio file so we can measure true
+/// real-time word-advance lag (wall-clock arrival minus actual word end time in the audio).
+func referenceWordEndTimes(_ url: URL, phrase: String) -> [Double?] {
+    let words = ScriptAligner(script: phrase).words
+    var out = Array(repeating: Double?.none, count: words.count)
+    guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+          let rec = SFSpeechRecognizer(locale: Locale(identifier: "en_US")),
+          rec.supportsOnDeviceRecognition else { return out }
+    let req = SFSpeechURLRecognitionRequest(url: url)
+    req.requiresOnDeviceRecognition = true
+    req.shouldReportPartialResults = false
+    var segments: [SFTranscriptionSegment] = []
+    var done = false
+    let task = rec.recognitionTask(with: req) { result, error in
+        if let result, result.isFinal {
+            segments = result.bestTranscription.segments
+            done = true
+        } else if error != nil {
+            done = true
+        }
+    }
+    spin(10) { done }
+    task.cancel()
+    // Align segments sequentially onto script words.
+    var wIdx = 0
+    for seg in segments where seg.duration > 0 {
+        let segToks = SpeechText.tokens(seg.substring)
+        guard let firstTok = segToks.first else { continue }
+        for probe in wIdx..<min(words.count, wIdx + 3) {
+            if let wt = SpeechText.tokens(words[probe]).first, SpeechText.matches(firstTok, wt) {
+                out[probe] = seg.timestamp + seg.duration
+                wIdx = probe + 1
+                break
+            }
+        }
+    }
+    return out
 }
 
 struct Transcript {
     var events: [(TimeInterval, SpeechEvent)] = []
     var states: [SpeechState] = []
+    var levels: [(TimeInterval, Float)] = []
 }
 
-func transcribe(_ url: URL, phrase: String, legacy: Bool) throws {
-    let name = legacy ? "SFSpeechRecognizer" : "SpeechAnalyzer"
+struct BenchmarkResult {
+    let label: String
+    let engineName: String
+    let setupMs: Double
+    let ttfwMs: Double
+    let burstCount: Int
+    let medianCadenceMs: Double
+    let meanWordLagMs: Double?
+    let firstFinalMs: Double
+    let recall: Double
+    let reachedWords: Int
+    let totalWords: Int
+}
+
+func transcribe(_ url: URL, phrase: String, label: String, preference: SpeechEnginePreference,
+                contextualStrings: [String] = [],
+                legacyMaxTask: TimeInterval = 55,
+                wordEndTimes: [Double?] = [],
+                minRecall: Double = 0.85,
+                requireComplete: Bool = true) throws -> BenchmarkResult? {
     let samples = try sampleBuffers(url)
     let tail = try silence(like: samples[0], seconds: 2.5)
-    let engine = SpeechEngine(locale: Locale(identifier: "en_US"), preferLegacy: legacy)
+    let engine = SpeechEngine(locale: Locale(identifier: "en_US"), preference: preference)
+    engine.legacyMaxTaskDuration = legacyMaxTask
+    if !contextualStrings.isEmpty { engine.updateContextualStrings(contextualStrings) }
+
     var t = Transcript()
     let clock = ProcessInfo.processInfo
     var t0 = clock.systemUptime
     engine.onEvent = { t.events.append((clock.systemUptime - t0, $0)) }
     engine.onState = { t.states.append($0) }
-    let setup = clock.systemUptime
+    engine.onAudioLevel = { t.levels.append((clock.systemUptime - t0, $0)) }
+
+    let setupStart = clock.systemUptime
     engine.start()
     spin(60) { t.states.contains { if case .listening = $0 { return true }; if case .unavailable = $0 { return true }; return false } }
-    print(String(format: "%@ setup %.2fs states %@", name, clock.systemUptime - setup, "\(t.states)"))
+    let setupMs = (clock.systemUptime - setupStart) * 1000
+    print(String(format: "%@ setup %.0fms states %@", label, setupMs, "\(t.states)"))
     if case .unavailable(let reason)? = t.states.last {
-        print("SKIP \(name): \(reason) (SFSpeechRecognizer authorization: \(SFSpeechRecognizer.authorizationStatus().rawValue))")
+        print("SKIP \(label): \(reason) (SFSpeechRecognizer authorization: \(SFSpeechRecognizer.authorizationStatus().rawValue))")
         engine.stop()
-        return
+        return nil
     }
     guard case .listening(let engineName)? = t.states.last else {
-        expect(false, "\(name) listening", "\(t.states)")
-        return
+        expect(false, "\(label) listening", "\(t.states)")
+        return nil
     }
-    expect(engineName == name, "\(name) engine", engineName)
 
-    // Feed at real time from a background thread, like the capture queue.
+    // Feed at true 1x real-time speed from a background thread, like the capture queue.
     var fed = false
     t0 = clock.systemUptime
-    let audioSeconds = Double(samples.count + tail.count) * 1024 / AVAudioFormat(cmAudioFormatDescription: samples[0].formatDescription!).sampleRate
+    let rate = AVAudioFormat(cmAudioFormatDescription: samples[0].formatDescription!).sampleRate
+    let audioSeconds = Double(samples.count + tail.count) * 1024 / rate
     var lastSpeechAt: TimeInterval = 0
     Thread.detachNewThread {
-        let rate = AVAudioFormat(cmAudioFormatDescription: samples[0].formatDescription!).sampleRate
         for (i, s) in (samples + tail).enumerated() {
             let due = t0 + Double(i) * 1024 / rate
             Thread.sleep(forTimeInterval: max(0, due - clock.systemUptime))
@@ -293,49 +528,167 @@ func transcribe(_ url: URL, phrase: String, legacy: Bool) throws {
         }
         fed = true
     }
-    spin(audioSeconds + 10) { fed && t.events.last.map { if case .final = $0.1 { return true }; return false } == true }
-    spin(1.0)
+    spin(audioSeconds + 8) { fed && t.events.last.map { if case .final = $0.1 { return true }; return false } == true }
+    spin(0.8)
     engine.stop()
 
     var script = ScriptAligner(script: phrase)
     var captions = CaptionBuffer()
-    for (_, e) in t.events {
+    var wordReachedAt = Array(repeating: Double?.none, count: script.words.count)
+    for (time, e) in t.events {
+        let before = script.nextWord
         script.apply(e)
         captions.apply(e)
+        let after = script.nextWord
+        if after > before {
+            for idx in before..<min(after, wordReachedAt.count) where wordReachedAt[idx] == nil {
+                wordReachedAt[idx] = time
+            }
+        }
     }
+
+    // Distinct update bursts (>15ms apart) measure visual streaming smoothness.
+    var bursts: [Double] = []
+    for (time, e) in t.events {
+        if case .volatile = e {
+            if let last = bursts.last, time - last < 0.015 { continue }
+            bursts.append(time)
+        }
+    }
+    var gaps: [Double] = []
+    for i in 1..<bursts.count { gaps.append((bursts[i] - bursts[i - 1]) * 1000) }
+    gaps.sort()
+    let medianCadence = gaps.isEmpty ? 0 : gaps[gaps.count / 2]
+
+    var meanWordLagMs: Double? = nil
+    if wordEndTimes.count == script.words.count {
+        var lags: [Double] = []
+        for i in 0..<wordEndTimes.count {
+            if let reached = wordReachedAt[i], let endTime = wordEndTimes[i] {
+                lags.append((reached - endTime) * 1000)
+            }
+        }
+        if !lags.isEmpty { meanWordLagMs = lags.reduce(0, +) / Double(lags.count) }
+    }
+
     let firstVolatile = t.events.first { if case .volatile = $0.1 { return true }; return false }?.0
     let firstFinal = t.events.first { if case .final = $0.1 { return true }; return false }?.0
-    for (time, e) in t.events.prefix(40) { print(String(format: "  %5.2fs %@", time, "\(e)")) }
     let heard = captions.words.map(\.text).joined(separator: " ")
-    print(String(format: "%@: %d events, first volatile %.2fs, first final %.2fs, speech audio ends %.2fs",
-                 name, t.events.count, firstVolatile ?? -1, firstFinal ?? -1, lastSpeechAt))
-    print("\(name) heard: \(heard)")
-    print("\(name) teleprompter reached word \(script.nextWord)/\(script.words.count)")
-    expect(firstVolatile != nil, "\(name) volatile results")
-    expect(firstFinal != nil, "\(name) final results")
     let expected = Set(SpeechText.spokenTokens(phrase))
     let got = Set(SpeechText.spokenTokens(heard))
-    let recall = Double(expected.intersection(got).count) / Double(expected.count)
-    print(String(format: "%@ word recall %.0f%%", name, recall * 100))
-    expect(recall >= 0.8, "\(name) recall", "\(recall)")
-    expect(script.isComplete, "\(name) teleprompter completes", "\(script.nextWord)/\(script.words.count)")
+    let recall = expected.isEmpty ? 1.0 : Double(expected.intersection(got).count) / Double(expected.count)
+
+    let lagStr = meanWordLagMs.map { String(format: "%.0fms", $0) } ?? "n/a"
+    print(String(format: "%@ [%@]: TTFW %.0fms | bursts %d | cadence med %.0fms | wordLag %@ | final %.2fs (audio %.2fs) | recall %.0f%% | words %d/%d",
+                 label, engineName, (firstVolatile ?? -1) * 1000, bursts.count, medianCadence, lagStr,
+                 firstFinal ?? -1, lastSpeechAt, recall * 100, script.nextWord, script.words.count))
+    print("  heard: \(heard)")
+
+    // Verify throttled onAudioLevel fired cleanly during speech and dropped during silence.
+    let speechLevels = t.levels.filter { $0.0 < lastSpeechAt }.map(\.1)
+    let tailLevels = t.levels.filter { $0.0 > lastSpeechAt + 0.5 }.map(\.1)
+    expect(!t.levels.isEmpty && (speechLevels.max() ?? 0) > 0.2, "\(label) audio level detects speech", "count=\(t.levels.count) max=\(speechLevels.max() ?? 0)")
+    if !tailLevels.isEmpty {
+        expect((tailLevels.last ?? 1) < 0.1, "\(label) audio level decays on silence", "last=\(tailLevels.last ?? -1)")
+    }
+
+    expect(firstVolatile != nil, "\(label) volatile results")
+    expect(firstFinal != nil, "\(label) final results")
+    expect(recall >= minRecall, "\(label) recall", String(format: "%.0f%%", recall * 100))
+    if requireComplete {
+        expect(script.isComplete, "\(label) teleprompter completes", "\(script.nextWord)/\(script.words.count)")
+    }
+
+    return BenchmarkResult(
+        label: label,
+        engineName: engineName,
+        setupMs: setupMs,
+        ttfwMs: (firstVolatile ?? -1) * 1000,
+        burstCount: bursts.count,
+        medianCadenceMs: medianCadence,
+        meanWordLagMs: meanWordLagMs,
+        firstFinalMs: (firstFinal ?? -1) * 1000,
+        recall: recall,
+        reachedWords: script.nextWord,
+        totalWords: script.words.count
+    )
+}
+
+func synthesizeWAV(_ phrase: String, in dir: URL, name: String) throws -> URL {
+    let aiff = dir.appendingPathComponent("\(name).aiff")
+    let wav = dir.appendingPathComponent("\(name).wav")
+    func run(_ exe: String, _ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw SpeechFailure("\(exe) exited \(p.terminationStatus)") }
+    }
+    try run("/usr/bin/say", ["-o", aiff.path, phrase])
+    try run("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEF32@48000", "-c", "1", aiff.path, wav.path])
+    return wav
 }
 
 @main struct CheckSpeechMain {
     static func main() throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         checkAligner()
-        print("aligner: \(passes) passed, \(failures) failed")
+        checkAdversarialAligner()
+        checkOverlapDedupe()
+        print("aligner + overlap: \(passes) passed, \(failures) failed")
         let args = Array(CommandLine.arguments.dropFirst())
         guard args.count >= 2 else { exit(failures == 0 ? 0 : 1) }
+
         let phrase = args[0]
         let files = args.dropFirst().map { URL(fileURLWithPath: $0) }
-        for f in files { try checkConverter(f) }
+        for f in files { try checkConverterAndRMS(f) }
+
+        let refEnds = referenceWordEndTimes(files[0], phrase: phrase)
+
+        var results: [BenchmarkResult] = []
         if #available(macOS 26.0, *) {
             print("SpeechTranscriber.isAvailable \(SpeechTranscriber.isAvailable)")
-            try transcribe(files[0], phrase: phrase, legacy: false)
+            if let r = try transcribe(files[0], phrase: phrase, label: "Dictation (default lowLatency)", preference: .lowLatency, wordEndTimes: refEnds) {
+                results.append(r)
+            }
+            if let r = try transcribe(files[0], phrase: phrase, label: "SpeechTranscriber (baseline)", preference: .highAccuracy, wordEndTimes: refEnds) {
+                results.append(r)
+            }
         }
-        try transcribe(files.count > 1 ? files[1] : files[0], phrase: phrase, legacy: true)
+        let legacyFile = files.count > 1 ? files[1] : files[0]
+        if let r = try transcribe(legacyFile, phrase: phrase, label: "SFSpeechRecognizer (legacy)", preference: .legacy, wordEndTimes: refEnds) {
+            results.append(r)
+        }
+        // Real mid-sentence dual-task overlapping handoff proof (forces handoff at 2.8s on a ~5.5s clip).
+        if let r = try transcribe(files[0], phrase: phrase, label: "SFSpeechRecognizer (2.8s handoff)", preference: .legacy, legacyMaxTask: 2.8, wordEndTimes: refEnds) {
+            results.append(r)
+        }
+
+        // Jargon + live contextualStrings proof using upcomingContextStrings() from ScriptAligner.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("webcam-speech-\(ProcessInfo.processInfo.processIdentifier)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let jargonPhrase = "Today SpeechAnalyzer and CoreMedia stream AVFoundation buffers into SwiftUI on macOS with Metal and Kubernetes."
+        let jargonWAV = try synthesizeWAV(jargonPhrase, in: tmpDir, name: "jargon")
+        let jargonAligner = ScriptAligner(script: jargonPhrase)
+        let jargonCtx = jargonAligner.upcomingContextStrings()
+        if #available(macOS 26.0, *) {
+            if let r = try transcribe(jargonWAV, phrase: jargonPhrase, label: "Dictation jargon + ctx", preference: .lowLatency, contextualStrings: jargonCtx, minRecall: 0.90) {
+                results.append(r)
+            }
+        }
+
+        if !results.isEmpty {
+            print("\n=== 1x Real-Time Benchmark Summary ===")
+            for r in results {
+                let lag = r.meanWordLagMs.map { String(format: "%4.0fms", $0) } ?? "   n/a"
+                print(String(format: "  %-34s | TTFW %4.0fms | cadence %4.0fms | wordLag %@ | bursts %2d | recall %3.0f%% | %d/%d",
+                             (r.label as NSString).utf8String!, r.ttfwMs, r.medianCadenceMs, lag,
+                             r.burstCount, r.recall * 100, r.reachedWords, r.totalWords))
+            }
+        }
+
         print("speech: \(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }

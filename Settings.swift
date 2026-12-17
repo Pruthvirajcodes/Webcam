@@ -12,6 +12,44 @@ enum OverlayMode: String {
     case teleprompter
 }
 
+enum OverlayTextSize: String, CaseIterable {
+    case small
+    case medium
+    case large
+
+    var label: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Medium"
+        case .large: return "Large"
+        }
+    }
+
+    var scale: CGFloat {
+        switch self {
+        case .small: return 0.85
+        case .medium: return 1.0
+        case .large: return 1.22
+        }
+    }
+
+    var smaller: OverlayTextSize {
+        switch self {
+        case .small: return .small
+        case .medium: return .small
+        case .large: return .medium
+        }
+    }
+
+    var larger: OverlayTextSize {
+        switch self {
+        case .small: return .medium
+        case .medium: return .large
+        case .large: return .large
+        }
+    }
+}
+
 enum QualityPreset: String, CaseIterable {
     case small
     case balanced
@@ -119,17 +157,22 @@ final class AppSettings {
         set { defaults.set(newValue.rawValue, forKey: "overlayMode") }
     }
 
+    var overlayTextSize: OverlayTextSize {
+        get { OverlayTextSize(rawValue: defaults.string(forKey: "overlayTextSize") ?? "") ?? .medium }
+        set { defaults.set(newValue.rawValue, forKey: "overlayTextSize") }
+    }
+
     /// Empty string means the system English locale, or US English.
     var speechLocale: String {
         get { defaults.string(forKey: "speechLocale") ?? "" }
         set { defaults.set(newValue, forKey: "speechLocale") }
     }
 
-    /// Teleprompter script. Falls back to a short sample so the mode works right away.
+    /// Teleprompter script. Falls back to a short sample until the user edits or clears it.
     var script: String {
         get {
-            let s = defaults.string(forKey: "script") ?? ""
-            return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.sampleScript : s
+            guard let saved = defaults.string(forKey: "script") else { return Self.sampleScript }
+            return saved
         }
         set { defaults.set(newValue, forKey: "script") }
     }
