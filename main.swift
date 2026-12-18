@@ -223,10 +223,14 @@ final class SettingsViewController: NSViewController {
     private let cameraPopup = NSPopUpButton()
     private let micPopup = NSPopUpButton()
     private let qualityPopup = NSPopUpButton()
+    private let enginePopup = NSPopUpButton()
     private let speechPopup = NSPopUpButton()
+    private let modelButton = NSButton()
     private let textSizeControl = NSSegmentedControl(labels: OverlayTextSize.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
     private let folderButton = NSButton()
     private let cliButton = NSButton()
+    private var speechRow: NSGridRow?
+    private var modelRow: NSGridRow?
 
     private var cameraIDs: [String] = []
     private var micIDs: [String] = []
@@ -261,8 +265,13 @@ final class SettingsViewController: NSViewController {
         micPopup.action = #selector(micChanged)
         qualityPopup.target = self
         qualityPopup.action = #selector(qualityChanged)
+        enginePopup.target = self
+        enginePopup.action = #selector(engineChanged)
         speechPopup.target = self
         speechPopup.action = #selector(speechChanged)
+        modelButton.bezelStyle = .rounded
+        modelButton.target = self
+        modelButton.action = #selector(modelAction)
         textSizeControl.target = self
         textSizeControl.action = #selector(textSizeChanged)
         textSizeControl.segmentStyle = .rounded
@@ -279,11 +288,15 @@ final class SettingsViewController: NSViewController {
             [makeLabel("Camera"), cameraPopup],
             [makeLabel("Microphone"), micPopup],
             [makeLabel("Quality"), qualityPopup],
-            [makeLabel("Speech"), speechPopup],
+            [makeLabel("Engine"), enginePopup],
+            [makeLabel("Model"), modelButton],
+            [makeLabel("Language"), speechPopup],
             [makeLabel("Text Size"), textSizeControl],
             [makeLabel("Save to"), folderButton],
             [makeLabel("CLI Tool"), cliButton]
         ])
+        modelRow = grid.row(at: 4)
+        speechRow = grid.row(at: 5)
         grid.translatesAutoresizingMaskIntoConstraints = false
         grid.rowSpacing = 10
         grid.columnSpacing = 10
@@ -344,6 +357,17 @@ final class SettingsViewController: NSViewController {
             qualityPopup.selectItem(at: qualityPresets.firstIndex(of: .balanced) ?? 0)
         }
 
+        enginePopup.removeAllItems()
+        for kind in SpeechEngineKind.allCases { enginePopup.addItem(withTitle: kind.label) }
+        if let idx = SpeechEngineKind.allCases.firstIndex(of: settings.speechEngine) {
+            enginePopup.selectItem(at: idx)
+        }
+
+        let useParakeet = settings.speechEngine == .parakeet
+        modelRow?.isHidden = !useParakeet
+        speechRow?.isHidden = useParakeet
+        refreshModelButton()
+
         speechPopup.removeAllItems()
         for locale in AppSettings.speechLocales { speechPopup.addItem(withTitle: locale.name) }
         speechPopup.selectItem(at: AppSettings.speechLocales.firstIndex { $0.id == settings.speechLocale } ?? 0)
@@ -382,6 +406,70 @@ final class SettingsViewController: NSViewController {
         let idx = qualityPopup.indexOfSelectedItem
         guard idx >= 0 && idx < qualityPresets.count else { return }
         settings.quality = qualityPresets[idx]
+    }
+
+    private func refreshModelButton(progress: String? = nil) {
+        let mgr = SpeechModelManager.shared
+        if let progress {
+            modelButton.title = "\(progress) (Cancel)"
+        } else if mgr.isDownloading {
+            modelButton.title = "Downloading… (Cancel)"
+        } else if mgr.isParakeetReady {
+            let mb = max(1, Int((Double(mgr.installedSizeBytes()) / 1_048_576.0).rounded()))
+            modelButton.title = "Installed (\(mb) MB) · Remove…"
+        } else {
+            modelButton.title = "Download Parakeet v2 (460 MB)…"
+        }
+    }
+
+    @objc private func engineChanged() {
+        let idx = enginePopup.indexOfSelectedItem
+        guard SpeechEngineKind.allCases.indices.contains(idx) else { return }
+        settings.speechEngine = SpeechEngineKind.allCases[idx]
+        refresh()
+        onSpeechChange()
+    }
+
+    @objc private func modelAction() {
+        let mgr = SpeechModelManager.shared
+        if mgr.isDownloading {
+            mgr.cancelDownload()
+            refreshModelButton()
+            return
+        }
+        if mgr.isParakeetReady {
+            let alert = NSAlert()
+            alert.messageText = "Remove Parakeet v2 Model?"
+            alert.informativeText = "Frees ~635 MB from ~/Library/Application Support/Webcam/Models. You can re-download anytime."
+            alert.addButton(withTitle: "Remove")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                try? mgr.deleteParakeetModels()
+                refreshModelButton()
+                onSpeechChange()
+            }
+            return
+        }
+        refreshModelButton(progress: "Starting…")
+        mgr.ensureParakeetReady(
+            onProgress: { [weak self] _, detail in
+                DispatchQueue.main.async { self?.refreshModelButton(progress: detail) }
+            },
+            completion: { [weak self] result in
+                DispatchQueue.main.async {
+                    self?.refreshModelButton()
+                    switch result {
+                    case .success:
+                        self?.onSpeechChange()
+                    case .failure(let error):
+                        let alert = NSAlert()
+                        alert.messageText = "Webcam"
+                        alert.informativeText = error.localizedDescription
+                        alert.runModal()
+                    }
+                }
+            }
+        )
     }
 
     @objc private func speechChanged() {

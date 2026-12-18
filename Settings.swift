@@ -12,6 +12,18 @@ enum OverlayMode: String {
     case teleprompter
 }
 
+enum SpeechEngineKind: String, CaseIterable {
+    case parakeet
+    case apple
+
+    var label: String {
+        switch self {
+        case .parakeet: return "Parakeet v2 (Best · On-Device)"
+        case .apple: return "Apple Speech (Built-in · 0 MB)"
+        }
+    }
+}
+
 enum OverlayTextSize: String, CaseIterable {
     case small
     case medium
@@ -128,6 +140,10 @@ final class AppSettings {
         .urls(for: .moviesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Webcam", isDirectory: true)
 
+    static let modelsFolder: URL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Webcam/Models", isDirectory: true)
+
     private let defaults = UserDefaults.standard
 
     var mode: CaptureMode {
@@ -162,7 +178,12 @@ final class AppSettings {
         set { defaults.set(newValue.rawValue, forKey: "overlayTextSize") }
     }
 
-    /// Empty string means the system English locale, or US English.
+    var speechEngine: SpeechEngineKind {
+        get { SpeechEngineKind(rawValue: defaults.string(forKey: "speechEngine") ?? "") ?? .parakeet }
+        set { defaults.set(newValue.rawValue, forKey: "speechEngine") }
+    }
+
+    /// Empty string defaults safely to US English (en_US).
     var speechLocale: String {
         get { defaults.string(forKey: "speechLocale") ?? "" }
         set { defaults.set(newValue, forKey: "speechLocale") }
@@ -184,7 +205,7 @@ final class AppSettings {
     """
 
     static let speechLocales: [(id: String, name: String)] = [
-        ("", "Automatic"), ("en_US", "English (US)"), ("en_GB", "English (UK)"), ("en_IN", "English (India)"),
+        ("", "English (US · Default)"), ("en_US", "English (US)"), ("en_GB", "English (UK)"), ("en_IN", "English (India)"),
         ("en_AU", "English (Australia)"), ("en_CA", "English (Canada)"), ("en_IE", "English (Ireland)"),
         ("en_NZ", "English (New Zealand)"), ("en_SG", "English (Singapore)"), ("en_ZA", "English (South Africa)")
     ]

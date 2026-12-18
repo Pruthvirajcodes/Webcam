@@ -4,16 +4,18 @@ import Speech
 
 enum SpeechState: Equatable {
     case starting
-    case downloading
+    case downloading(progress: Double?, detail: String)
     case listening(engine: String)
     case unavailable(String)
 }
 
 /// Engine selection strategy for `SpeechEngine`.
 enum SpeechEnginePreference: Equatable {
-    /// Default on macOS 26+: SpeechAnalyzer with DictationTranscriber (~250ms update cadence,
-    /// ~570ms TTFW, live contextualStrings biasing, unlimited duration). Falls back to
-    /// SpeechTranscriber, then SFSpeechRecognizer.
+    /// On-device NVIDIA Parakeet TDT 0.6B v2 INT8 + Silero VAD v5 + AudioConditioner (sherpa-onnx).
+    /// Starts Apple Speech (en_US) immediately on first launch while Parakeet downloads, then hot-swaps.
+    case parakeet
+    /// Apple SpeechAnalyzer with DictationTranscriber (~250ms cadence, ~570ms TTFW, live biasing).
+    /// Falls back to SpeechTranscriber, then SFSpeechRecognizer.
     case lowLatency
     /// SpeechAnalyzer with SpeechTranscriber (richer formatting, ~960ms chunk cadence).
     case highAccuracy
@@ -27,8 +29,11 @@ enum SpeechEnginePreference: Equatable {
 final class SpeechEngine: @unchecked Sendable {
     let locale: Locale
     let preference: SpeechEnginePreference
+    let modelManager: SpeechModelManager
     var onEvent: (SpeechEvent) -> Void = { _ in }
     var onState: (SpeechState) -> Void = { _ in }
+    /// Optional secondary status banner (e.g. background Parakeet download progress while Apple Speech bridges live).
+    var onBanner: ((String?) -> Void)?
     /// Optional normalized voice level in `0...1`, throttled to ~18 Hz on `callbackQueue`.
     var onAudioLevel: ((Float) -> Void)?
 
@@ -42,6 +47,8 @@ final class SpeechEngine: @unchecked Sendable {
     private var pending = 0
     private var stopped = false
     private var backend: SpeechBackend?
+    private var usingParakeetBackend = false
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var contextualStrings: [String] = []
     private var lastLevelReport: TimeInterval = 0
     private var smoothedLevel: Float = 0
@@ -58,18 +65,21 @@ final class SpeechEngine: @unchecked Sendable {
         self.init(locale: locale, preference: preferLegacy ? .legacy : .lowLatency, callbackQueue: callbackQueue)
     }
 
-    init(locale: Locale, preference: SpeechEnginePreference, callbackQueue: DispatchQueue = .main) {
+    init(
+        locale: Locale,
+        preference: SpeechEnginePreference,
+        modelManager: SpeechModelManager = .shared,
+        callbackQueue: DispatchQueue = .main
+    ) {
         self.locale = locale
         self.preference = preference
+        self.modelManager = modelManager
         self.callbackQueue = callbackQueue
     }
 
     static func resolveLocale(_ identifier: String) -> Locale {
         if !identifier.isEmpty { return Locale(identifier: identifier) }
-        let current = Locale.current
-        if current.language.languageCode?.identifier == "en", current.region != nil {
-            return Locale(identifier: "en_" + (current.region?.identifier ?? "US"))
-        }
+        // Always default Apple Speech fallback to en_US: en_IN deletes 42–72% of words on real Brio audio.
         return Locale(identifier: "en_US")
     }
 
@@ -87,7 +97,10 @@ final class SpeechEngine: @unchecked Sendable {
     func start() {
         report(.starting)
         queue.async {
+            self.installMemoryPressureGuard()
             switch self.preference {
+            case .parakeet:
+                self.startParakeetOrBridge()
             case .lowLatency:
                 if #available(macOS 26.0, *) {
                     self.startDictationAnalyzer()
@@ -111,6 +124,9 @@ final class SpeechEngine: @unchecked Sendable {
         stopped = true
         lock.unlock()
         queue.async {
+            self.memoryPressureSource?.cancel()
+            self.memoryPressureSource = nil
+            self.usingParakeetBackend = false
             self.backend?.stop()
             self.backend = nil
         }
@@ -127,7 +143,9 @@ final class SpeechEngine: @unchecked Sendable {
             self.pending -= 1
             self.lock.unlock()
             guard !self.isStopped else { return }
-            self.updateAudioLevel(sample)
+            if !self.usingParakeetBackend {
+                self.updateAudioLevel(sample)
+            }
             self.backend?.append(sample)
         }
     }
@@ -176,6 +194,7 @@ final class SpeechEngine: @unchecked Sendable {
         let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
         let bits = asbd.mBitsPerChannel
 
+        var sum: Double = 0
         var sumSq: Double = 0
         var count = 0
 
@@ -186,6 +205,7 @@ final class SpeechEngine: @unchecked Sendable {
             var idx = 0
             while idx < total {
                 let v = Double(ptr[idx])
+                sum += v
                 sumSq += v * v
                 count += 1
                 idx += stride
@@ -198,6 +218,7 @@ final class SpeechEngine: @unchecked Sendable {
             var idx = 0
             while idx < total {
                 let v = Double(ptr[idx]) * scale
+                sum += v
                 sumSq += v * v
                 count += 1
                 idx += stride
@@ -207,7 +228,10 @@ final class SpeechEngine: @unchecked Sendable {
         }
 
         guard count > 0 else { return 0 }
-        let rms = sqrt(sumSq / Double(count))
+        // Remove per-buffer DC offset so hardware bias (e.g. Brio 100's -42.1 dBFS DC) never lights up idle silence.
+        let mean = sum / Double(count)
+        let variance = max(0.0, (sumSq / Double(count)) - mean * mean)
+        let rms = sqrt(variance)
         if rms <= 1e-6 { return 0 }
         // Map -52 dBFS → 0.0 and -6 dBFS → 1.0 for natural visual voice-activity dynamics.
         let db = 20.0 * log10(rms)
@@ -254,8 +278,129 @@ final class SpeechEngine: @unchecked Sendable {
         callbackQueue.async { if !self.isStopped { self.onState(state) } }
     }
 
+    private func reportBanner(_ text: String?) {
+        callbackQueue.async { if !self.isStopped { self.onBanner?(text) } }
+    }
+
+    private func reportConditionedLevel(_ raw: Float) {
+        guard onAudioLevel != nil else { return }
+        smoothedLevel = raw >= smoothedLevel ? (0.65 * raw + 0.35 * smoothedLevel) : (0.25 * raw + 0.75 * smoothedLevel)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLevelReport >= Self.levelReportInterval else { return }
+        lastLevelReport = now
+        let level = smoothedLevel < 0.01 ? 0 : smoothedLevel
+        callbackQueue.async {
+            if !self.isStopped { self.onAudioLevel?(level) }
+        }
+    }
+
     private func emit(_ event: SpeechEvent) {
         callbackQueue.async { if !self.isStopped { self.onEvent(event) } }
+    }
+
+    private func installMemoryPressureGuard() {
+        guard memoryPressureSource == nil else { return }
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.critical], queue: queue)
+        src.setEventHandler { [weak self] in
+            guard let self, !self.isStopped, self.usingParakeetBackend else { return }
+            NSLog("Webcam speech: critical memory pressure — falling back from Parakeet v2 to Apple Speech (en_US)")
+            self.usingParakeetBackend = false
+            self.backend?.stop()
+            self.backend = nil
+            self.reportBanner("Low memory · switched to Apple Speech")
+            if #available(macOS 26.0, *) {
+                self.startDictationAnalyzer()
+            } else {
+                self.startLegacy()
+            }
+        }
+        memoryPressureSource = src
+        src.resume()
+    }
+
+    private func startParakeetOrBridge() {
+        if let paths = modelManager.resolvedParakeetPaths() {
+            loadParakeetBackend(paths: paths, hotSwapBanner: false)
+            return
+        }
+        // Instant-start usability: start Apple Speech (en_US) right away while downloading Parakeet v2 in background.
+        reportBanner("Downloading Parakeet v2…")
+        if #available(macOS 26.0, *) {
+            startDictationAnalyzer()
+        } else {
+            startLegacy()
+        }
+        modelManager.ensureParakeetReady(
+            onProgress: { [weak self] _, detail in
+                self?.reportBanner(detail)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.queue.async {
+                    guard !self.isStopped else { return }
+                    switch result {
+                    case .success(let paths):
+                        self.loadParakeetBackend(paths: paths, hotSwapBanner: true)
+                    case .failure(let error):
+                        NSLog("Webcam speech: Parakeet download failed (%@); staying on Apple Speech", "\(error)")
+                        self.reportBanner("Using Apple Speech · \(error.localizedDescription)")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak engine = self] in
+                            engine?.reportBanner(nil)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    private func loadParakeetBackend(paths: ParakeetModelPaths, hotSwapBanner: Bool) {
+        let initialContext = contextualStrings
+        let speechQ = queue
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            do {
+                let b = try SherpaParakeetBackend(
+                    paths: paths,
+                    speechQueue: speechQ,
+                    contextualStrings: initialContext,
+                    onLevel: { [weak self] lvl in self?.reportConditionedLevel(lvl) },
+                    emit: { [weak self] ev in self?.emit(ev) }
+                )
+                speechQ.async {
+                    if self.isStopped { b.stop(); return }
+                    let old = self.backend
+                    self.backend = b
+                    self.usingParakeetBackend = true
+                    old?.stop()
+                    if self.contextualStrings != initialContext {
+                        b.updateContextualStrings(self.contextualStrings)
+                    }
+                    self.report(.listening(engine: "Parakeet v2"))
+                    if hotSwapBanner {
+                        self.reportBanner("Parakeet v2 ready")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak engine = self] in
+                            engine?.reportBanner(nil)
+                        }
+                    } else {
+                        self.reportBanner(nil)
+                    }
+                }
+            } catch {
+                NSLog("Webcam speech: Parakeet init failed (%@); falling back to Apple Speech", "\(error)")
+                speechQ.async {
+                    guard !self.isStopped else { return }
+                    self.usingParakeetBackend = false
+                    self.reportBanner(nil)
+                    if self.backend == nil {
+                        if #available(macOS 26.0, *) {
+                            self.startDictationAnalyzer()
+                        } else {
+                            self.startLegacy()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @available(macOS 26.0, *)
@@ -268,10 +413,10 @@ final class SpeechEngine: @unchecked Sendable {
                     locale: locale,
                     contextualStrings: initialContext,
                     emit: { [weak self] in self?.emit($0) },
-                    downloading: { [weak self] in self?.report(.downloading) }
+                    downloading: { [weak self] in self?.report(.downloading(progress: nil, detail: "Downloading Apple speech model…")) }
                 )
                 queue.async {
-                    if self.isStopped { b.stop(); return }
+                    if self.isStopped || self.usingParakeetBackend { b.stop(); return }
                     self.backend = b
                     if self.contextualStrings != initialContext {
                         b.updateContextualStrings(self.contextualStrings)
@@ -281,7 +426,7 @@ final class SpeechEngine: @unchecked Sendable {
             } catch {
                 NSLog("Webcam speech: DictationTranscriber unavailable (%@); trying SpeechTranscriber", "\(error)")
                 queue.async {
-                    if !self.isStopped { self.startSpeechTranscriberAnalyzer() }
+                    if !self.isStopped && !self.usingParakeetBackend { self.startSpeechTranscriberAnalyzer() }
                 }
             }
         }
@@ -297,10 +442,10 @@ final class SpeechEngine: @unchecked Sendable {
                     locale: locale,
                     contextualStrings: initialContext,
                     emit: { [weak self] in self?.emit($0) },
-                    downloading: { [weak self] in self?.report(.downloading) }
+                    downloading: { [weak self] in self?.report(.downloading(progress: nil, detail: "Downloading Apple speech model…")) }
                 )
                 queue.async {
-                    if self.isStopped { b.stop(); return }
+                    if self.isStopped || self.usingParakeetBackend { b.stop(); return }
                     self.backend = b
                     if self.contextualStrings != initialContext {
                         b.updateContextualStrings(self.contextualStrings)
@@ -309,7 +454,7 @@ final class SpeechEngine: @unchecked Sendable {
                 }
             } catch {
                 NSLog("Webcam speech: SpeechAnalyzer unavailable (%@); using SFSpeechRecognizer", "\(error)")
-                queue.async { if !self.isStopped { self.startLegacy() } }
+                queue.async { if !self.isStopped && !self.usingParakeetBackend { self.startLegacy() } }
             }
         }
     }
@@ -419,7 +564,7 @@ enum SpeechOverlap {
     }
 }
 
-private protocol SpeechBackend: AnyObject {
+protocol SpeechBackend: AnyObject {
     /// Called on the speech queue.
     func append(_ sample: CMSampleBuffer)
     func updateContextualStrings(_ phrases: [String])

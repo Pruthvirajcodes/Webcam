@@ -575,7 +575,13 @@ func transcribe(_ url: URL, phrase: String, label: String, preference: SpeechEng
     let firstFinal = t.events.first { if case .final = $0.1 { return true }; return false }?.0
     let heard = captions.words.map(\.text).joined(separator: " ")
     let expected = Set(SpeechText.spokenTokens(phrase))
-    let got = Set(SpeechText.spokenTokens(heard))
+    let gotList = SpeechText.spokenTokens(heard)
+    var got = Set(gotList)
+    if gotList.count >= 2 {
+        for i in 0..<(gotList.count - 1) {
+            got.insert(gotList[i] + gotList[i + 1])
+        }
+    }
     let recall = expected.isEmpty ? 1.0 : Double(expected.intersection(got).count) / Double(expected.count)
 
     let lagStr = meanWordLagMs.map { String(format: "%.0fms", $0) } ?? "n/a"
@@ -677,6 +683,84 @@ func synthesizeWAV(_ phrase: String, in dir: URL, name: String) throws -> URL {
             if let r = try transcribe(jargonWAV, phrase: jargonPhrase, label: "Dictation jargon + ctx", preference: .lowLatency, contextualStrings: jargonCtx, minRecall: 0.90) {
                 results.append(r)
             }
+        }
+
+        // Unit tests for Parakeet front-end & packaging invariants (Tracks 02, 06, 07, 08, 10)
+        expect(SpeechEngine.resolveLocale("").identifier == "en_US", "resolveLocale defaults to en_US (never en_IN)")
+        expect(SpeechEngine.resolveLocale("en_GB").identifier == "en_GB", "resolveLocale preserves explicit locale")
+
+        // AudioConditioner: DC blocker removes Brio 100 -42.1 dBFS DC bias
+        do {
+            let cond = AudioConditioner()
+            var dcBuf = [Float](repeating: 0.00782, count: 16_000) // 1.0s pure DC
+            _ = dcBuf.withUnsafeMutableBufferPointer { cond.processInPlace($0) }
+            let tail = dcBuf.suffix(4000)
+            let mean = abs(tail.reduce(0, +) / Float(tail.count))
+            expect(mean < 1e-4, "AudioConditioner removes Brio DC bias", "\(mean)")
+            expect(cond.telemetry.gainDB < 0.1, "AudioConditioner keeps idle gainDB at 0", "\(cond.telemetry.gainDB)")
+            expect(cond.telemetry.normalizedLevel < 0.02, "AudioConditioner DC-free idle normalizedLevel == 0", "\(cond.telemetry.normalizedLevel)")
+
+            // Quiet speech (-42 dBFS 220 Hz sine) after 0.5s of -60 dBFS quiet room floor gets boosted without clipping
+            let condQuiet = AudioConditioner()
+            var roomNoise = (0..<8_000).map { i -> Float in
+                0.00782 + 0.0014 * sinf(2 * .pi * 97 * Float(i) / 16_000)
+            }
+            _ = roomNoise.withUnsafeMutableBufferPointer { condQuiet.processInPlace($0) }
+            var quietBuf = (0..<32_000).map { i -> Float in
+                0.00782 + 0.011 * sinf(2 * .pi * 220 * Float(i) / 16_000)
+            }
+            _ = quietBuf.withUnsafeMutableBufferPointer { condQuiet.processInPlace($0) }
+            expect(condQuiet.telemetry.gainDB >= 6.0 && condQuiet.telemetry.gainDB <= 14.1, "AudioConditioner boosts quiet speech", "gainDB=\(condQuiet.telemetry.gainDB)")
+
+            // Loud speech (-14 dBFS) stays untouched (~0 dB)
+            let condLoud = AudioConditioner()
+            var loudBuf = (0..<16_000).map { i -> Float in
+                0.28 * sinf(2 * .pi * 220 * Float(i) / 16_000)
+            }
+            _ = loudBuf.withUnsafeMutableBufferPointer { condLoud.processInPlace($0) }
+            expect(condLoud.telemetry.gainDB < 0.5, "AudioConditioner leaves loud speech untouched", "gainDB=\(condLoud.telemetry.gainDB)")
+
+            // Isolated 15 ms keyboard click does not trigger speech gain pumping
+            let condClick = AudioConditioner()
+            var clickBuf = [Float](repeating: 0, count: 16_000)
+            clickBuf[8000] = 0.25
+            clickBuf[8001] = -0.20
+            _ = clickBuf.withUnsafeMutableBufferPointer { condClick.processInPlace($0) }
+            expect(condClick.telemetry.gainDB < 0.1, "AudioConditioner rejects isolated click", "gainDB=\(condClick.telemetry.gainDB)")
+        }
+
+        // SentencePieceHotwordEncoder: strips `:` and `/` so sherpa-onnx never aborts EncodeHotwords
+        do {
+            let fakeTokens = "<blk> 0\n\u{2581}9 1\n\u{2581}30 2\n\u{2581}ci 3\n\u{2581}cd 4\n\u{2581}ff 5\nm 6\np 7\ne 8\ng 9\n"
+            let enc = SentencePieceHotwordEncoder(tokensContent: fakeTokens)
+            let encoded = enc.encode(phrases: ["9:30", "CI/CD", "ffmpeg"], scoreBoost: 1.6)
+            expect(!encoded.contains("9:30"), "HotwordEncoder strips colons from phrase tokens", encoded)
+            expect(encoded.contains("\u{2581}ff m p e g :1.60"), "HotwordEncoder encodes ffmpeg", encoded)
+            expect(encoded.split(separator: "/").count == 3, "HotwordEncoder preserves 3 sanitized entries", encoded)
+        }
+
+        // SpeechModelManager SHA-256 verification rejects mismatch
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("webcam-sha-test-\(UUID().uuidString)")
+            try! Data("hello parakeet".utf8).write(to: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            var threw = false
+            do {
+                try SpeechModelManager.verifySHA256(fileURL: tmp, expected: String(repeating: "0", count: 64))
+            } catch { threw = true }
+            expect(threw, "SpeechModelManager rejects corrupt SHA-256")
+        }
+
+        // Live Parakeet v2 test when models are present locally
+        if SpeechModelManager.shared.isParakeetReady {
+            if let r = try transcribe(files[0], phrase: phrase, label: "Parakeet v2 (sherpa-onnx)", preference: .parakeet, wordEndTimes: refEnds) {
+                results.append(r)
+            }
+            if let r = try transcribe(jargonWAV, phrase: jargonPhrase, label: "Parakeet v2 jargon + hw", preference: .parakeet, contextualStrings: jargonCtx, minRecall: 0.90) {
+                results.append(r)
+            }
+        } else {
+            print("Parakeet v2 live check skipped (models not yet in \(SpeechModelManager.shared.rootFolder.path))")
         }
 
         if !results.isEmpty {

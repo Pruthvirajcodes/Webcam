@@ -1,6 +1,29 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h}"
+
+SHERPA_VER="2.0.4"
+SHERPA_TAR="sherpa-onnx-v${SHERPA_VER}-osx-arm64-shared-no-tts-lib.tar.bz2"
+SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_VER}/${SHERPA_TAR}"
+SHERPA_SHA="2862e2cbd00c5a94e1a939b48f56b9d15f3a7361535e63deb92937d1928539b5"
+SHERPA_LIB="$PWD/.cache/sherpa-onnx-v${SHERPA_VER}/lib"
+
+ensure_sherpa_libs() {
+  if [[ -f "$SHERPA_LIB/libsherpa-onnx-c-api.dylib" && -f "$SHERPA_LIB/libonnxruntime.dylib" ]]; then
+    return 0
+  fi
+  mkdir -p "$SHERPA_LIB"
+  local tmp=$(mktemp -d "$PWD/.cache/.dl.XXXXXX")
+  trap "rm -rf '$tmp'" RETURN
+  curl -fL --retry 3 -o "$tmp/$SHERPA_TAR" "$SHERPA_URL"
+  local got=$(shasum -a 256 "$tmp/$SHERPA_TAR" | awk '{print $1}')
+  [[ "$got" == "$SHERPA_SHA" ]] || { echo "SHA-256 mismatch for $SHERPA_TAR" >&2; exit 1; }
+  tar -xjf "$tmp/$SHERPA_TAR" -C "$tmp"
+  local src="$tmp/sherpa-onnx-v${SHERPA_VER}-osx-arm64-shared-no-tts-lib/lib"
+  cp "$src/libsherpa-onnx-c-api.dylib" "$SHERPA_LIB/"
+  cp "$src/libonnxruntime.dylib" "$SHERPA_LIB/"
+}
+
 work=$(mktemp -d "$PWD/.test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 if [[ ${1:-} == --mode ]]; then
@@ -8,21 +31,32 @@ if [[ ${1:-} == --mode ]]; then
   "$work/Mode"
   exit
 fi
+
+ensure_sherpa_libs
+
 # Test binaries get their own bundle ID so permissions and defaults never touch the app's.
 sed 's/local.codetorso.Webcam/local.codetorso.Webcam.check/' Info.plist > "$work/Info.plist"
 if [[ ${1:-} == --speech ]]; then
-  # Aligner unit checks, then on-device transcription of `say` audio with both engines.
-  swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 ScriptAligner.swift SpeechEngine.swift CheckSpeech.swift \
+  # Aligner, AudioConditioner, HotwordEncoder, and on-device transcription checks.
+  swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 \
+    -import-objc-header third_party/sherpa-onnx/c-api.h \
+    -L "$SHERPA_LIB" -lsherpa-onnx-c-api \
+    -Xlinker -rpath -Xlinker "$SHERPA_LIB" \
+    ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift CheckSpeech.swift \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" -o "$work/SpeechCheck"
   phrase="Today we are testing live captions on a quiet Mac mini, and the teleprompter follows every word."
   say -o "$work/phrase.aiff" "$phrase"
   afconvert -f WAVE -d LEF32@48000 -c 1 "$work/phrase.aiff" "$work/mono48k-float.wav"
   afconvert -f WAVE -d LEI16@44100 -c 2 "$work/phrase.aiff" "$work/stereo44k-int16.wav"
-  "$work/SpeechCheck" "$phrase" "$work/mono48k-float.wav" "$work/stereo44k-int16.wav"
+  "$work/SpeechCheck" "$phrase" "$work/mono48k-float.wav" "$work/stereo44k-int16.wav" "${@:2}"
   exit
 fi
 swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -D CHECK -suppress-warnings \
-  main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift ScriptAligner.swift SpeechEngine.swift SpeechOverlay.swift Check.swift \
+  -import-objc-header third_party/sherpa-onnx/c-api.h \
+  -L "$SHERPA_LIB" -lsherpa-onnx-c-api \
+  -Xlinker -rpath -Xlinker "$SHERPA_LIB" \
+  main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift \
+  ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift SpeechOverlay.swift Check.swift \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" -o "$work/Test"
 cd "$work"
 mkdir .check

@@ -788,6 +788,7 @@ final class SpeechOverlayController {
     private let settings: AppSettings
     private var engine: SpeechEngine?
     private var state: SpeechState?
+    private var banner: String?
     private(set) var mode: OverlayMode
     private(set) var aligner: ScriptAligner
     private(set) var captions = CaptionBuffer()
@@ -857,10 +858,15 @@ final class SpeechOverlayController {
     func stop() { stopEngine() }
 
     private func startEngine() {
-        let e = SpeechEngine(locale: SpeechEngine.resolveLocale(settings.speechLocale))
+        let pref: SpeechEnginePreference = settings.speechEngine == .parakeet ? .parakeet : .lowLatency
+        let e = SpeechEngine(locale: SpeechEngine.resolveLocale(settings.speechLocale), preference: pref)
         e.onEvent = { [weak self] in self?.handle($0) }
         e.onState = { [weak self] in
             self?.state = $0
+            self?.render()
+        }
+        e.onBanner = { [weak self] text in
+            self?.banner = text
             self?.render()
         }
         e.onAudioLevel = { [weak self] level in
@@ -890,6 +896,7 @@ final class SpeechOverlayController {
     private func stopEngine() {
         fade?.cancel()
         lastContextWord = Int.min
+        banner = nil
         view.setAudioLevel(0)
         guard let e = engine else { return }
         engine = nil
@@ -954,12 +961,14 @@ final class SpeechOverlayController {
     private var statusText: String? {
         if !micAvailable { return "Microphone is off" }
         switch state {
-        case .downloading?: return "Downloading English speech model…"
+        case .downloading(_, let detail)?: return detail
         case .unavailable(let reason)?: return reason
-        case .starting? where mode == .captions && captions.isEmpty: return "Starting speech…"
+        case .starting? where mode == .captions && captions.isEmpty:
+            return banner ?? "Starting speech…"
         default: break
         }
         if mode == .teleprompter && aligner.isEmpty { return "Add a script to start  ·  ⌘E" }
+        if let banner, !banner.isEmpty { return banner }
         return nil
     }
 

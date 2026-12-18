@@ -613,6 +613,9 @@ struct ScriptAligner {
     private(set) var position = 0
     private var previewCount = 0
     private var ignoredPrefix = 0
+    /// Unmatched trailing tokens carried across incremental `.final` chunk boundaries
+    /// (so multi-word compounds like "speech" | "analyzer" or "Mac" | "OS" match seamlessly).
+    private var pendingTail: [String] = []
     private let tokenTexts: [String]
 
     init(script: String) {
@@ -664,8 +667,11 @@ struct ScriptAligner {
         let spoken = SpeechText.spokenTokens(text)
         let skip = min(ignoredPrefix, spoken.count)
         ignoredPrefix -= skip
-        committed = advance(from: committed, Array(spoken.dropFirst(skip)), partialLast: false)
+        let combined = pendingTail + spoken.dropFirst(skip)
+        let (newPos, matchedEnd) = advance(from: committed, combined, partialLast: false)
+        committed = newPos
         position = committed
+        pendingTail = Array(combined.dropFirst(matchedEnd).suffix(4))
         previewCount = 0
     }
 
@@ -674,7 +680,8 @@ struct ScriptAligner {
     mutating func preview(_ text: String) {
         let spoken = SpeechText.spokenTokens(text)
         previewCount = spoken.count
-        position = advance(from: committed, Array(spoken.dropFirst(min(ignoredPrefix, spoken.count))), partialLast: true)
+        let combined = pendingTail + spoken.dropFirst(min(ignoredPrefix, spoken.count))
+        position = advance(from: committed, combined, partialLast: true).pos
     }
 
     mutating func reset() { move(to: 0) }
@@ -710,7 +717,10 @@ struct ScriptAligner {
 
         var seen: Set<String> = []
         func consider(_ phrase: String, tier: Int) {
-            let clean = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = phrase
+                .replacingOccurrences(of: ":", with: " ")
+                .replacingOccurrences(of: "/", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard clean.count >= 2 else { return }
             let key = clean.lowercased()
             guard !seen.contains(key) else { return }
@@ -800,14 +810,16 @@ struct ScriptAligner {
     private mutating func move(to p: Int) {
         committed = p
         position = p
+        pendingTail = []
         // Speech already heard belongs to the old position. Ignore it when it is re-sent.
         ignoredPrefix = previewCount
     }
 
-    private func advance(from start: Int, _ w: [String], partialLast: Bool) -> Int {
+    private func advance(from start: Int, _ w: [String], partialLast: Bool) -> (pos: Int, matchedEnd: Int) {
         let t = tokenTexts
         let n = t.count
         var p = start, i = 0
+        var matchedEnd = 0
         var unmatchedRun = 0
         while i < w.count, p < n {
             let word = w[i]
@@ -815,68 +827,70 @@ struct ScriptAligner {
 
             // 1. Direct token match.
             if SpeechText.matches(word, t[p]) {
-                p += 1; i += 1; unmatchedRun = 0; continue
+                p += 1; i += 1; matchedEnd = i; unmatchedRun = 0; continue
             }
 
             // 2. Spoken multiplier/unit aliases right after a number ("100 times" ↔ "100 x", "10 thousand" ↔ "10 k").
             if p > 0, isMultiplierAlias(spoken: word, script: t[p], prevScript: t[p - 1]) {
-                p += 1; i += 1; unmatchedRun = 0; continue
+                p += 1; i += 1; matchedEnd = i; unmatchedRun = 0; continue
             }
 
             // 3. Multi-token number equivalence ("two thousand and twenty six" ↔ "2026", "a hundred" ↔ "one hundred", "fifteen hundred" ↔ "1,500").
             if let (sVal, sLen) = SpeechText.parseSpokenNumber(t, at: p),
                let (wVal, wLen) = SpeechText.parseSpokenNumber(w, at: i),
                sVal == wVal {
-                p += sLen; i += wLen; unmatchedRun = 0; continue
+                p += sLen; i += wLen; matchedEnd = i; unmatchedRun = 0; continue
             }
 
             // 4. Multi-token joins in both directions (2..5 tokens: "a p i" ↔ "api", "mac o s" ↔ "macos", "open a i" ↔ "openai", "to day" ↔ "today").
             if let joinedCount = matchJoinedSpoken(w, at: i, against: t[p]) {
-                p += 1; i += joinedCount; unmatchedRun = 0; continue
+                p += 1; i += joinedCount; matchedEnd = i; unmatchedRun = 0; continue
             }
             if let joinedCount = matchJoinedScript(t, at: p, against: word) {
-                p += joinedCount; i += 1; unmatchedRun = 0; continue
+                p += joinedCount; i += 1; matchedEnd = i; unmatchedRun = 0; continue
             }
 
             // 5. Partial prefix matching on the live volatile tail ("transcrib"/"transcribe" → "transcriber", "tele pro" → "teleprompter").
             if partialLast {
                 if !hasNext, matchesPartialPrefix(spoken: word, script: t[p]) {
-                    p += 1; i += 1; unmatchedRun = 0; continue
+                    p += 1; i += 1; matchedEnd = i; unmatchedRun = 0; continue
                 }
                 if i + 1 == w.count - 1 {
                     let combined = word + w[i + 1]
                     if combined.count >= 4, !SpeechText.isStopword(t[p]), t[p].count > combined.count, t[p].hasPrefix(combined) {
-                        p += 1; i += 2; unmatchedRun = 0; continue
+                        p += 1; i += 2; matchedEnd = i; unmatchedRun = 0; continue
                     }
                 }
             }
 
             // 6. Spoken fillers ("um", "uh", ...).
-            if SpeechText.fillers.contains(word) { i += 1; continue }
+            if SpeechText.fillers.contains(word) { i += 1; matchedEnd = max(matchedEnd, i); continue }
 
             // 7. Intentional backwards retake / sentence restart (checked before single-word backtrack!).
             if let retake = retakeTarget(w, i, from: p, t) {
                 p = retake.scriptPos
                 i += retake.consumed
+                matchedEnd = i
                 unmatchedRun = 0
                 continue
             }
 
             // 8. Single-word stumble or repeat of something just said: hold position.
             if (max(0, p - backtrack)..<p).contains(where: { SpeechText.matches(word, t[$0]) }) {
-                i += 1; continue
+                i += 1; matchedEnd = max(matchedEnd, i); continue
             }
 
             // 9. Immediate short skip (1–2 words ahead). During an off-script ad-lib (unmatchedRun >= 3),
             //    require two-word confirmation so stray words in an ad-lib don't drift the cursor forward.
             if let j = skipTarget(word, next: hasNext ? w[i + 1] : nil, from: p, t, allowUnconfirmed: unmatchedRun < 3) {
-                p = j + 1; i += 1; unmatchedRun = 0; continue
+                p = j + 1; i += 1; matchedEnd = i; unmatchedRun = 0; continue
             }
 
             // 10. Longer forward resync (skipped passage or rejoin after ad-lib).
             if let sync = resync(w, i, from: p, t) {
                 p = sync.scriptPos
                 i += sync.consumed
+                matchedEnd = i
                 unmatchedRun = 0
                 continue
             }
@@ -884,7 +898,7 @@ struct ScriptAligner {
             i += 1
             unmatchedRun += 1
         }
-        return p
+        return (p, matchedEnd)
     }
 
     private func isMultiplierAlias(spoken: String, script: String, prevScript: String) -> Bool {
