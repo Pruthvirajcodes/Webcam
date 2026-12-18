@@ -46,7 +46,7 @@ swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -Osize -whole-module-op
   -L "$SHERPA_LIB" -lsherpa-onnx-c-api \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift \
-  ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift SpeechOverlay.swift \
+  ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift SpeechOverlay.swift PrompterPanel.swift \
   -o "$app/Contents/MacOS/Webcam"
 strip -x "$app/Contents/MacOS/Webcam"
 

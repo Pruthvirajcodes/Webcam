@@ -56,7 +56,7 @@ swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -D CHECK -suppress-warn
   -L "$SHERPA_LIB" -lsherpa-onnx-c-api \
   -Xlinker -rpath -Xlinker "$SHERPA_LIB" \
   main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift \
-  ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift SpeechOverlay.swift Check.swift \
+  ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift SpeechOverlay.swift PrompterPanel.swift Check.swift \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" -o "$work/Test"
 cd "$work"
 mkdir .check

@@ -817,9 +817,11 @@ final class SherpaParakeetBackend: SpeechBackend {
         let v = vad
         recognizer = nil
         vad = nil
+        SpeechEngine.teardown.enter()
         decodeQueue.async {
             if let v { SherpaOnnxDestroyVoiceActivityDetector(v) }
             if let rec { SherpaOnnxDestroyOfflineRecognizer(rec) }
+            SpeechEngine.teardown.leave()
         }
     }
 

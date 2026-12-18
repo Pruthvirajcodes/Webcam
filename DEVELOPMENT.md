@@ -34,12 +34,16 @@ Live Captions (⌘3) and Teleprompter (⌘4) transcribe the microphone on the Ma
 
 The teleprompter follows your voice through the script in `ScriptAligner.swift`. It is pure and deterministic, so it is tested without audio.
 
+The script shows as a narrow column of short lines, broken at phrase boundaries (`PhraseWrap` in `SpeechOverlay.swift`). The line you are saying stays in the top row and the rows below move up as you speak, so your eyes rest in one spot under the camera. R restarts, P pauses, and the arrow keys step a word.
+
+Pin to Top of Screen (⇧⌘P) moves the script into a small panel that hangs from the top edge of the display (`PrompterPanel.swift`). It floats over other apps, takes no focus, and has `sharingType = .none`, so screen sharing and recordings leave it out. Drag it sideways to sit under an off-center camera. Hover for pause, restart, edit and unpin.
+
 ```sh
 ./check.sh --speech     # aligner cases, then `say` audio through both engines
-./check.sh --overlay    # the overlay in the real app, with synthetic events and `say` audio
+./check.sh --overlay    # the overlay and the pinned panel in the real app, with synthetic events and `say` audio
 ```
 
-Set `WEBCAM_SHOTS=/some/dir` to save overlay screenshots from `--overlay`.
+Set `WEBCAM_SHOTS=/some/dir` to save overlay screenshots from `--overlay`. The check also takes real screen captures of the pinned panel to prove captures leave it out. It hands keyboard focus back to the app you were in, except for a moment while it types into the script editor.
 
 To compare the current writer with the original, use a local 1080p30 MP4 and an FFmpeg build with libvmaf. The original source comes from commit `9b49a1f`, so use a full clone.
 

@@ -119,16 +119,22 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
+    /// Native teardown still in flight on background queues. Quitting waits on it, because
+    /// `exit` runs onnxruntime's static destructors and a decoder still being freed aborts.
+    static let teardown = DispatchGroup()
+
     func stop() {
         lock.lock()
         stopped = true
         lock.unlock()
+        Self.teardown.enter()
         queue.async {
             self.memoryPressureSource?.cancel()
             self.memoryPressureSource = nil
             self.usingParakeetBackend = false
             self.backend?.stop()
             self.backend = nil
+            Self.teardown.leave()
         }
     }
 

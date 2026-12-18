@@ -178,6 +178,18 @@ final class AppSettings {
         set { defaults.set(newValue.rawValue, forKey: "overlayTextSize") }
     }
 
+    /// The teleprompter hangs from the top of the screen instead of sitting in the window.
+    var teleprompterPinned: Bool {
+        get { defaults.bool(forKey: "teleprompterPinned") }
+        set { defaults.set(newValue, forKey: "teleprompterPinned") }
+    }
+
+    /// How far right of the screen's center the pinned teleprompter sits, in points.
+    var pinOffsetX: Double {
+        get { defaults.double(forKey: "pinOffsetX") }
+        set { defaults.set(newValue, forKey: "pinOffsetX") }
+    }
+
     var speechEngine: SpeechEngineKind {
         get { SpeechEngineKind(rawValue: defaults.string(forKey: "speechEngine") ?? "") ?? .parakeet }
         set { defaults.set(newValue.rawValue, forKey: "speechEngine") }
@@ -199,7 +211,7 @@ final class AppSettings {
     }
 
     static let sampleScript = """
-    Hi, I'm recording this with Webcam. The next word to say lights up right under the camera, so my eyes stay near the lens.
+    Hi, I'm recording this with Webcam. The script follows my voice in short lines right under the camera, so my eyes stay on the lens.
 
     If I skip a word or stumble, it keeps my place. Press R to start over.
     """

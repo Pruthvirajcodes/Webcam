@@ -43,6 +43,7 @@ final class Scene: NSView {
     let settingsButton = NSButton()
     let overlayButton = NSButton()
     let scriptButton = NSButton()
+    let pinButton = NSButton()
     let overlayDot = CALayer()
     private(set) var overlay: SpeechOverlayView?
     /// Teleprompter keys (R, ← and →). Returns false to pass the key on.
@@ -86,6 +87,8 @@ final class Scene: NSView {
         configureSymbolButton(overlayButton, symbol: "captions.bubble", size: 17, tip: "Live captions and teleprompter", a11y: "Speech overlay")
         configureSymbolButton(scriptButton, symbol: "doc.text", size: 16, tip: "Edit script (⌘E)", a11y: "Edit script")
         scriptButton.isHidden = true
+        configureSymbolButton(pinButton, symbol: "pin", size: 15, tip: "Pin to top of screen (⇧⌘P)", a11y: "Pin teleprompter to top of screen")
+        pinButton.isHidden = true
         overlayDot.cornerRadius = 1.75
         overlayDot.isHidden = true
         layer?.addSublayer(overlayDot)
@@ -118,7 +121,7 @@ final class Scene: NSView {
         needsLayout = true
     }
 
-    func updateOverlayButtons(mode: OverlayMode) {
+    func updateOverlayButtons(mode: OverlayMode, pinned: Bool) {
         let teleprompterTint = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.38, alpha: 1.0)
         let symbol: String
         let tint: NSColor
@@ -137,7 +140,7 @@ final class Scene: NSView {
         case .teleprompter:
             symbol = "text.line.first.and.arrowtriangle.forward"
             tint = teleprompterTint
-            overlayButton.toolTip = "Teleprompter on (⌘4) · R restart · ←/→ nudge"
+            overlayButton.toolTip = "Teleprompter on (⌘4) · R restart · P pause · ←/→ nudge"
             overlayDot.isHidden = false
             overlayDot.backgroundColor = teleprompterTint.withAlphaComponent(0.95).cgColor
         }
@@ -149,6 +152,12 @@ final class Scene: NSView {
         overlayButton.setAccessibilityValue(mode == .off ? "Off" : (mode == .captions ? "Live captions" : "Teleprompter"))
         scriptButton.isHidden = mode != .teleprompter
         scriptButton.toolTip = "Edit script (⌘E) · R to restart · ←/→ nudge"
+        pinButton.isHidden = mode != .teleprompter
+        pinButton.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin", accessibilityDescription: "Pin teleprompter to top of screen")?
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
+        pinButton.contentTintColor = pinned ? teleprompterTint : .white
+        pinButton.toolTip = pinned ? "Unpin from top of screen (⇧⌘P)" : "Pin to top of screen (⇧⌘P)"
+        pinButton.setAccessibilityValue(pinned ? "Pinned" : "In window")
         needsLayout = true
     }
 
@@ -188,20 +197,25 @@ final class Scene: NSView {
         preview.frame = bounds
         flashLayer.frame = bounds
         shade.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 110)
-        let top = NSRect(x: 0, y: bounds.maxY - SpeechOverlayView.height, width: bounds.width, height: SpeechOverlayView.height)
-        overlay?.scrim.frame = top
-        overlay?.frame = top
+        overlay?.frame = NSRect(x: 0, y: bounds.maxY - SpeechOverlayView.height, width: bounds.width, height: SpeechOverlayView.height)
+        overlay?.layoutScrim()
         CATransaction.commit()
 
         shutter.frame = NSRect(x: bounds.midX - 28, y: 17, width: 56, height: 56)
         videoModeButton.frame = NSRect(x: bounds.midX - 78, y: 27, width: 34, height: 36)
         photoModeButton.frame = NSRect(x: bounds.midX + 44, y: 27, width: 34, height: 36)
 
-        folder.frame = NSRect(x: 14, y: 25, width: 38, height: 40)
-        overlayButton.frame = NSRect(x: 52, y: 27, width: 34, height: 36)
+        // Four buttons only fit left of the mode switch in a small window if they close up a little.
+        let tight = !pinButton.isHidden && bounds.width < 470
+        let left: CGFloat = tight ? 8 : 14
+        let pitch: CGFloat = tight ? 31 : 34
+        let first = left + (tight ? 35 : 38)
+        folder.frame = NSRect(x: left, y: 25, width: 38, height: 40)
+        overlayButton.frame = NSRect(x: first, y: 27, width: 34, height: 36)
         overlayDot.frame = NSRect(x: overlayButton.frame.midX - 1.75, y: 25, width: 3.5, height: 3.5)
-        scriptButton.frame = NSRect(x: 86, y: 27, width: 34, height: 36)
-        muted.frame = NSRect(x: scriptButton.isHidden ? 88 : 122, y: 36, width: 56, height: 18)
+        scriptButton.frame = NSRect(x: first + pitch, y: 27, width: 34, height: 36)
+        pinButton.frame = NSRect(x: first + 2 * pitch, y: 27, width: 34, height: 36)
+        muted.frame = NSRect(x: first + (scriptButton.isHidden ? 36 : 3 * pitch + 2), y: 36, width: 56, height: 18)
         if muted.frame.maxX > videoModeButton.frame.minX - 4 {
             muted.frame = NSRect(x: 14, y: 72, width: 56, height: 18)
         }
@@ -516,13 +530,26 @@ final class SettingsViewController: NSViewController {
     }
 }
 
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSPopoverDelegate {
     let settings = AppSettings()
     let recorder = Recorder()
     let shrinker = Shrinker(detectSynchronously: false)
     lazy var scene = Scene(session: recorder.session)
     lazy var speech = SpeechOverlayController(recorder: recorder, settings: settings)
+    lazy var prompter: PrompterPanelController = {
+        let p = PrompterPanelController(textView: self.speech.islandView)
+        let island = p.island
+        for (button, action) in [(island.pauseButton, #selector(togglePause)), (island.restartButton, #selector(restartScript)),
+                                 (island.editButton, #selector(editScriptFromIsland)), (island.unpinButton, #selector(unpinFromIsland))] {
+            button.target = self
+            button.action = action
+        }
+        p.onOffsetChange = { [weak self] in self?.settings.pinOffsetX = Double($0) }
+        p.holdsExpanded = { [weak self] in self?.scriptPopoverOnIsland == true && self?.scriptPopover?.isShown == true }
+        return p
+    }()
     private(set) var scriptPopover: NSPopover?
+    private var scriptPopoverOnIsland = false
     var window: NSWindow!
     var folder: URL = AppSettings.defaultFolder
     var mode: CaptureMode = .video
@@ -571,6 +598,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         speechMenu.addItem(withTitle: "Edit Script…", action: #selector(editScript), keyEquivalent: "e")
         let paste = speechMenu.addItem(withTitle: "Paste Script", action: #selector(pasteScript), keyEquivalent: "v")
         paste.keyEquivalentModifierMask = [.command, .option]
+        speechMenu.addItem(withTitle: "Pin to Top of Screen", action: #selector(togglePin), keyEquivalent: "P")
+        speechMenu.addItem(withTitle: "Pause Following", action: #selector(togglePause), keyEquivalent: "")
         speechMenu.addItem(withTitle: "Restart Script", action: #selector(restartScript), keyEquivalent: "r")
         speechMenu.addItem(withTitle: "Previous Word", action: #selector(previousWord), keyEquivalent: "[")
         speechMenu.addItem(withTitle: "Next Word", action: #selector(nextWord), keyEquivalent: "]")
@@ -617,7 +646,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         scene.overlayButton.action = #selector(showOverlayMenu)
         scene.scriptButton.target = self
         scene.scriptButton.action = #selector(editScript)
+        scene.pinButton.target = self
+        scene.pinButton.action = #selector(togglePin)
         scene.install(overlay: speech.view)
+        speech.onPauseChange = { [weak self] in self?.applyOverlayUI() }
         scene.onKey = { [weak self] event in self?.teleprompterKey(event) ?? false }
         scene.onCommandKey = { [weak self] event in self?.overlayCommandKey(event) ?? false }
         applyModeUI()
@@ -692,8 +724,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
     // MARK: Speech overlay
 
+    /// Buttons and the pinned panel follow the overlay mode, the pin and the pause.
     func applyOverlayUI() {
-        scene.updateOverlayButtons(mode: speech.mode)
+        scene.updateOverlayButtons(mode: speech.mode, pinned: speech.isPinned)
+        if speech.showsIsland {
+            prompter.setPaused(speech.isPaused)
+            if prompter.isVisible {
+                prompter.relayout()
+            } else {
+                prompter.show(on: window.screen ?? NSScreen.main, offsetX: CGFloat(settings.pinOffsetX))
+            }
+        } else if prompter.isVisible {
+            if scriptPopoverOnIsland { scriptPopover?.performClose(nil) }
+            prompter.hide()
+        }
+    }
+
+    /// Moves the teleprompter between the window and the top of the screen.
+    @objc func togglePin() {
+        if speech.mode != .teleprompter {
+            speech.setPinned(true)
+            setOverlay(.teleprompter)
+        } else {
+            speech.setPinned(!speech.isPinned)
+            applyOverlayUI()
+        }
+    }
+
+    /// The Webcam window may be buried under a call. Bring it up so the script has somewhere to land.
+    @objc func unpinFromIsland() {
+        speech.setPinned(false)
+        applyOverlayUI()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func togglePause() {
+        speech.setPaused(!speech.isPaused)
     }
 
     func setOverlay(_ mode: OverlayMode) {
@@ -743,6 +810,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     func applyTextSize(_ size: OverlayTextSize) {
         speech.setTextSize(size)
         settingsVC?.refresh()
+        if prompter.isVisible { prompter.relayout() }
     }
 
     @objc func increaseTextSize() {
@@ -755,7 +823,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         applyTextSize(settings.overlayTextSize.smaller)
     }
 
-    @objc func editScript() {
+    @objc func editScript() { showScriptEditor(onIsland: false) }
+
+    /// The island's Edit button. Typing needs the app in front, so this is the one control that activates it.
+    @objc func editScriptFromIsland() { showScriptEditor(onIsland: true) }
+
+    private func showScriptEditor(onIsland: Bool) {
         if let pop = scriptPopover, pop.isShown {
             pop.performClose(nil)
             return
@@ -778,14 +851,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         let pop = NSPopover()
         pop.behavior = .transient
         pop.contentViewController = editor
+        pop.delegate = self
         editor.onDone = { [weak pop, weak self] in
             pop?.performClose(nil)
             if let self { self.window.makeFirstResponder(self.scene) }
         }
         scriptPopover = pop
+        if onIsland && prompter.isVisible {
+            scriptPopoverOnIsland = true
+            NSApp.activate(ignoringOtherApps: true)
+            prompter.setExpanded(true)
+            prompter.island.layoutSubtreeIfNeeded()
+            let anchor = prompter.island.editButton
+            pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+            // The script is as private as the island it hangs from.
+            editor.view.window?.sharingType = .none
+            return
+        }
+        scriptPopoverOnIsland = false
         scene.layoutSubtreeIfNeeded()
         let anchor = scene.scriptButton.isHidden ? scene.overlayButton : scene.scriptButton
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard (notification.object as? NSPopover) === scriptPopover, scriptPopoverOnIsland else { return }
+        scriptPopoverOnIsland = false
+        prompter.scheduleCollapse()
     }
 
     @objc func pasteScript() {
@@ -808,6 +900,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         switch event.keyCode {
         case 15: speech.resetScript()           // R
+        case 35: togglePause()                  // P
         case 123: speech.step(-1)               // ←
         case 124: speech.step(1)                // →
         default: return false
@@ -838,6 +931,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         case #selector(selectCaptions)?: item.state = speech.mode == .captions ? .on : .off
         case #selector(selectTeleprompter)?: item.state = speech.mode == .teleprompter ? .on : .off
         case #selector(restartScript)?, #selector(previousWord)?, #selector(nextWord)?: return speech.mode == .teleprompter
+        case #selector(togglePin)?: item.state = speech.showsIsland ? .on : .off
+        case #selector(togglePause)?:
+            item.title = speech.isPaused ? "Resume Following" : "Pause Following"
+            return speech.mode == .teleprompter
         case #selector(increaseTextSize)?: return speech.mode != .off && settings.overlayTextSize != .large
         case #selector(decreaseTextSize)?: return speech.mode != .off && settings.overlayTextSize != .small
         default: break
@@ -884,7 +981,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
             onSpeechChange: { [weak self] in self?.speech.restartEngine() },
             onTextSizeChange: { [weak self] in
                 guard let self else { return }
-                self.speech.setTextSize(self.settings.overlayTextSize)
+                self.applyTextSize(self.settings.overlayTextSize)
             }
         )
         settingsVC = vc
@@ -1051,6 +1148,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
     func applicationWillTerminate(_ note: Notification) {
         speech.stop()
+        // The decoder is freed on its own queue. Leaving before that finishes crashes on the way out.
+        _ = SpeechEngine.teardown.wait(timeout: .now() + 4)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

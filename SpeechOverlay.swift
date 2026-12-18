@@ -1,8 +1,100 @@
 import AppKit
 import CoreMedia
 
-/// Captions or the eye-line magnetic teleprompter, drawn at the top of the window right under the camera.
+/// Breaks a script into short lines at natural phrase boundaries, so each line reads in one
+/// or two fixations and nothing dangles at a line end.
+enum PhraseWrap {
+    /// Words that belong with what follows. A line should not end on one.
+    private static let binders: Set<String> = [
+        "a", "an", "the", "of", "to", "in", "on", "at", "for", "with", "by", "from", "as", "and", "or", "but", "so", "if",
+        "my", "your", "our", "their", "his", "her", "its", "this", "that", "these", "those", "is", "are", "was", "were",
+        "be", "been", "am", "i'm", "it's", "you're", "we're", "i", "we", "you", "they", "he", "she", "it", "i'll", "we'll",
+        "very", "really", "just", "not", "no", "than", "into", "onto", "over", "under", "about"
+    ]
+    /// Words that open a new phrase. A line may start on one.
+    private static let leaders: Set<String> = [
+        "and", "but", "or", "so", "because", "that", "which", "who", "when", "while", "if", "then", "than", "to", "with",
+        "for", "in", "on", "at", "from", "by", "as", "into", "over", "under", "about", "without", "before", "after",
+        "until", "unless", "although", "though", "since", "where"
+    ]
+
+    static func lines(words: [String], widths: [CGFloat], space: CGFloat, maxWidth: CGFloat, paragraphStarts: Set<Int> = []) -> [Range<Int>] {
+        guard !words.isEmpty, words.count == widths.count else { return [] }
+        var out: [Range<Int>] = []
+        var start = 0
+        let ends = paragraphStarts.filter { $0 > 0 && $0 < words.count }.sorted() + [words.count]
+        for end in ends where end > start {
+            out += paragraph(words, widths, space, maxWidth, start..<end)
+            start = end
+        }
+        return out
+    }
+
+    /// Least-cost breaks for one paragraph: full lines, breaks after punctuation, no orphans.
+    private static func paragraph(_ words: [String], _ widths: [CGFloat], _ space: CGFloat, _ maxWidth: CGFloat, _ range: Range<Int>) -> [Range<Int>] {
+        let base = range.lowerBound
+        let n = range.count
+        let keys = range.map { key(words[$0]) }
+        let stops = range.map { stop(words[$0]) }
+        var best = [CGFloat](repeating: .greatestFiniteMagnitude, count: n + 1)
+        var from = [Int](repeating: 0, count: n + 1)
+        best[0] = 0
+        for j in 1...n {
+            var width: CGFloat = 0
+            var i = j - 1
+            while i >= 0 {
+                width += widths[base + i] + (i < j - 1 ? space : 0)
+                if width > maxWidth && j - i > 1 { break }
+                let isLast = j == n
+                let slack = max(0, maxWidth - width) / maxWidth
+                var cost = isLast ? 0 : 100 * slack * slack
+                if j - i == 1 && n > 1 { cost += 34 }
+                if !isLast {
+                    switch stops[j - 1] {
+                    case 2: cost -= 30
+                    case 1: cost -= 18
+                    default:
+                        if binders.contains(keys[j - 1]) { cost += 26 }
+                        cost += leaders.contains(keys[j]) ? -8 : 6
+                    }
+                }
+                if best[i] + cost < best[j] {
+                    best[j] = best[i] + cost
+                    from[j] = i
+                }
+                i -= 1
+            }
+        }
+        var out: [Range<Int>] = []
+        var j = n
+        while j > 0 {
+            out.append((base + from[j])..<(base + j))
+            j = from[j]
+        }
+        return out.reversed()
+    }
+
+    private static func key(_ word: String) -> String {
+        String(word.lowercased().replacingOccurrences(of: "’", with: "'").filter { $0.isLetter || $0.isNumber || $0 == "'" })
+    }
+
+    /// 2 after a sentence, 1 after a clause, 0 mid-phrase.
+    private static func stop(_ word: String) -> Int {
+        guard let last = word.trimmingCharacters(in: CharacterSet(charactersIn: "\"”’')]")).last else { return 0 }
+        if ".!?".contains(last) { return 2 }
+        if ",;:—–".contains(last) { return 1 }
+        return 0
+    }
+}
+
+/// Captions or the teleprompter. In the window it sits at the top of the preview; pinned, the
+/// same view fills the panel that hangs from the top edge of the screen.
 final class SpeechOverlayView: NSView {
+    enum Style {
+        case window
+        case island
+    }
+
     struct Run: Equatable {
         let text: String
         let alpha: CGFloat
@@ -16,6 +108,7 @@ final class SpeechOverlayView: NSView {
         let paragraphStarts: Set<Int>
         let nextWord: Int
         let isComplete: Bool
+        var isPaused = false
 
         var progress: CGFloat {
             guard !words.isEmpty else { return 0 }
@@ -29,19 +122,26 @@ final class SpeechOverlayView: NSView {
         case teleprompter
     }
 
-    private struct TapeWord {
-        let x: CGFloat
+    /// One centered row of the script.
+    struct PromptLine: Equatable {
+        let range: Range<Int>
+        /// Word offsets from the line's left edge, already scaled.
+        let xs: [CGFloat]
         let width: CGFloat
-        let center: CGFloat
-        let paragraphBreak: Bool
+        /// Top of the row in scroll space.
+        let y: CGFloat
+        /// Below 1 only when a single word is wider than the column.
+        let scale: CGFloat
     }
 
+    let style: Style
     /// Lives in the scene's layer, below the buttons and this view.
     let scrim = CAGradientLayer()
     private(set) var lines: [[Run]] = []
     private(set) var status: String?
     private(set) var teleprompter: TeleprompterState?
     private(set) var isShowingListeningDot = false
+    private(set) var promptLines: [PromptLine] = []
 
     var textSize: OverlayTextSize = .medium {
         didSet {
@@ -49,8 +149,17 @@ final class SpeechOverlayView: NSView {
             widthCache.removeAll()
             mediumWidthCache.removeAll()
             cachedSize = 0
-            rebuildTapeLayout(snap: true)
+            rebuildPromptLayout(snap: true)
+            layoutScrim()
             onBoundsChange()
+            needsDisplay = true
+        }
+    }
+
+    /// Height of a display notch above the island's first row.
+    var topInset: CGFloat = 0 {
+        didSet {
+            guard oldValue != topInset else { return }
             needsDisplay = true
         }
     }
@@ -64,22 +173,31 @@ final class SpeechOverlayView: NSView {
     private var cachedSize: CGFloat = 0
     private var lastLayoutWidth: CGFloat = 0
 
-    // Magnetic tape layout and critically-damped spring state.
-    private var tapeWords: [TapeWord] = []
-    private var tapeCachedWords: [String] = []
-    private var tapeCachedParagraphs: Set<Int> = []
-    private var tapeCachedFontSize: CGFloat = 0
-    private var hasTapePosition = false
-    private var currentTapeOffset: CGFloat = 0
-    private var targetTapeOffset: CGFloat = 0
-    private var tapeVelocity: CGFloat = 0
-    private var currentCapsuleWidth: CGFloat = 0
-    private var targetCapsuleWidth: CGFloat = 0
-    private var capsuleVelocity: CGFloat = 0
+    // Teleprompter layout and critically damped spring state.
+    private var wordLine: [Int] = []
+    private var promptCachedWords: [String] = []
+    private var promptCachedParagraphs: Set<Int> = []
+    private var promptCachedFontSize: CGFloat = 0
+    private var promptCachedColumn: CGFloat = 0
+    private var hasPromptPosition = false
+    private var currentScroll: CGFloat = 0
+    private var targetScroll: CGFloat = 0
+    private var scrollVelocity: CGFloat = 0
+    private var markerLine = -1
+    private var currentMarkerX: CGFloat = 0
+    private var targetMarkerX: CGFloat = 0
+    private var markerXVelocity: CGFloat = 0
+    private var currentMarkerWidth: CGFloat = 0
+    private var targetMarkerWidth: CGFloat = 0
+    private var markerWidthVelocity: CGFloat = 0
+    private var currentSpoken: CGFloat = 0
+    private var targetSpoken: CGFloat = 0
     private var currentProgress: CGFloat = 0
     private var targetProgress: CGFloat = 0
     private var completionProgress: CGFloat = 0
     private var targetCompletion: CGFloat = 0
+    private var currentDim: CGFloat = 0
+    private var targetDim: CGFloat = 0
 
     // Fluid caption entrance tracking.
     private var wordBirths: [Int: CFTimeInterval] = [:]
@@ -89,13 +207,24 @@ final class SpeechOverlayView: NSView {
     private var animTimer: Timer?
     private var lastTick: CFTimeInterval = 0
 
-    static let height: CGFloat = 152
+    /// Room for three rows of script at the largest text size. Captions use the top of it.
+    static let height: CGFloat = 190
+    private static let captionScrimHeight: CGFloat = 152
+
+    // Island metrics. The panel sizes itself from these.
+    static let islandPadX: CGFloat = 24
+    static let islandTopPad: CGFloat = 7
+    static let islandBottomPad: CGFloat = 9
+    /// Two full rows and the top of a third, which fades out.
+    static let islandRows: CGFloat = 2.62
+    /// Column width in ems: about 28 characters, a phrase the eye takes in without sweeping.
+    static let columnEms: CGFloat = 15
 
     private static let goldAccent = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.38, alpha: 1.0)
-    private static let goldWarmLight = NSColor(srgbRed: 1.0, green: 0.93, blue: 0.72, alpha: 1.0)
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+    init(style: Style) {
+        self.style = style
+        super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         // 5-stop smooth optical scrim: strong legibility over bright scenes, zero harsh seam.
@@ -106,7 +235,7 @@ final class SpeechOverlayView: NSView {
             NSColor.black.withAlphaComponent(0.11).cgColor,
             NSColor.clear.cgColor
         ]
-        scrim.locations = [0, 0.28, 0.56, 0.82, 1.0]
+        scrim.locations = Self.captionScrimStops
         // Layer y runs up on macOS: start dark at the top edge.
         scrim.startPoint = CGPoint(x: 0.5, y: 1)
         scrim.endPoint = CGPoint(x: 0.5, y: 0)
@@ -119,8 +248,12 @@ final class SpeechOverlayView: NSView {
         animTimer?.invalidate()
     }
 
+    private static let captionScrimStops: [NSNumber] = [0, 0.28, 0.56, 0.82, 1.0]
+    /// Three rows of script reach lower than two caption lines, so the scrim holds longer.
+    private static let prompterScrimStops: [NSNumber] = [0, 0.45, 0.72, 0.90, 1.0]
+
     override var isFlipped: Bool { true }
-    // Clicks and drags fall through to the window background.
+    // Clicks and drags fall through to the window background or the island.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -131,8 +264,9 @@ final class SpeechOverlayView: NSView {
             mediumWidthCache.removeAll()
             cachedSize = 0
             if displayMode == .teleprompter {
-                rebuildTapeLayout(snap: true)
+                rebuildPromptLayout(snap: true)
             }
+            layoutScrim()
             onBoundsChange()
             needsDisplay = true
         }
@@ -140,10 +274,32 @@ final class SpeechOverlayView: NSView {
 
     /// Always clears macOS window traffic lights (which end around x = 72) across all widths.
     var sideInset: CGFloat {
-        max(88, min(124, (bounds.width * 0.13).rounded()))
+        if style == .island { return Self.islandPadX }
+        return max(88, min(124, (bounds.width * 0.13).rounded()))
+    }
+
+    static func islandFontSize(_ size: OverlayTextSize) -> CGFloat {
+        switch size {
+        case .small: return 17
+        case .medium: return 20
+        case .large: return 24
+        }
+    }
+
+    static func rowHeight(fontSize: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        return ceil(font.ascender - font.descender) + (fontSize * 0.24).rounded()
+    }
+
+    /// Size of the island with its controls tucked away.
+    static func islandSize(textSize: OverlayTextSize, topInset: CGFloat) -> NSSize {
+        let size = islandFontSize(textSize)
+        let rows = ceil(rowHeight(fontSize: size) * islandRows)
+        return NSSize(width: (size * columnEms).rounded() + 2 * islandPadX, height: topInset + islandTopPad + rows + islandBottomPad)
     }
 
     var fontSize: CGFloat {
+        if style == .island { return Self.islandFontSize(textSize) }
         let base = min(26, max(16, (bounds.width / 34).rounded()))
         let scaled = (base * textSize.scale).rounded()
         let maxCompact: CGFloat = bounds.width < 500 ? 22 : 34
@@ -152,10 +308,44 @@ final class SpeechOverlayView: NSView {
 
     var font: NSFont { .systemFont(ofSize: fontSize, weight: .semibold) }
     var mediumFont: NSFont { .systemFont(ofSize: fontSize, weight: .medium) }
-    var activeWordFont: NSFont { .systemFont(ofSize: fontSize + 0.5, weight: .bold) }
-    var whisperFont: NSFont { .systemFont(ofSize: max(12, (fontSize * 0.60).rounded()), weight: .medium) }
     var textWidth: CGFloat { max(160, min(800, bounds.width - 2 * sideInset)) }
     var spaceWidth: CGFloat { width(of: " ") }
+
+    // Teleprompter geometry, in this view's flipped coordinates.
+    var rowHeight: CGFloat { Self.rowHeight(fontSize: fontSize) }
+    var columnWidth: CGFloat {
+        max(120, min((fontSize * Self.columnEms).rounded(), bounds.width - 2 * sideInset))
+    }
+    var promptTop: CGFloat { style == .island ? topInset + Self.islandTopPad : 15 }
+    var promptRows: CGFloat {
+        if style == .island { return Self.islandRows }
+        return max(2, min(3.3, (bounds.height - promptTop - 12) / rowHeight))
+    }
+    /// The scrim covers two caption lines, or the whole script block and a soft tail below it.
+    var scrimHeight: CGFloat {
+        guard displayMode == .teleprompter, !promptLines.isEmpty else { return Self.captionScrimHeight }
+        return max(Self.captionScrimHeight, min(bounds.height + 30, (columnRect.maxY + 46).rounded()))
+    }
+
+    /// Keeps the scrim under this view's top edge. The scene calls it after moving the view.
+    func layoutScrim() {
+        guard style == .window else { return }
+        let height = scrimHeight
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scrim.frame = NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height)
+        CATransaction.commit()
+    }
+    /// The block the script is drawn in. Nothing is drawn outside its width.
+    var columnRect: NSRect {
+        let width = columnWidth
+        return NSRect(x: ((bounds.width - width) * 0.5).rounded(), y: promptTop, width: width, height: promptRows * rowHeight)
+    }
+    /// Index into `promptLines` of the row being spoken.
+    var currentLine: Int {
+        guard let state = teleprompter, !wordLine.isEmpty else { return 0 }
+        return wordLine[min(max(0, state.nextWord), wordLine.count - 1)]
+    }
 
     func width(of word: String) -> CGFloat {
         width(of: word, isFinal: true)
@@ -182,10 +372,6 @@ final class SpeechOverlayView: NSView {
         }
     }
 
-    private func width(of word: String, with customFont: NSFont) -> CGFloat {
-        ceil((word as NSString).size(withAttributes: [.font: customFont, .kern: -0.01 * fontSize]).width)
-    }
-
     func wrap(_ words: [String], breaks: Set<Int> = []) -> [Range<Int>] {
         LineWrap.lines(widths: words.map(width(of:)), space: spaceWidth, maxWidth: textWidth, breaks: breaks)
     }
@@ -199,9 +385,11 @@ final class SpeechOverlayView: NSView {
         let sameContent = displayMode == .captions && lines == self.lines && status == self.status && showDot == isShowingListeningDot
         if sameContent && (alphaValue > 0) == visible { return }
 
+        if displayMode != .captions { setScrimStops(Self.captionScrimStops) }
         displayMode = visible ? .captions : .none
         teleprompter = nil
-        hasTapePosition = false
+        hasPromptPosition = false
+        layoutScrim()
         isShowingListeningDot = showDot
 
         let now = CACurrentMediaTime()
@@ -240,26 +428,28 @@ final class SpeechOverlayView: NSView {
         updateAnimationLoop()
     }
 
-    func showTeleprompter(_ state: TeleprompterState, visibleRuns: [[Run]], status: String?) {
+    func showTeleprompter(_ state: TeleprompterState, status: String?) {
         let hasScript = !state.words.isEmpty
         let visible = hasScript || status != nil
         let wasHidden = alphaValue == 0 || displayMode != .teleprompter
-        let scriptChanged = state.words != tapeCachedWords || state.paragraphStarts != tapeCachedParagraphs
+        let scriptChanged = state.words != promptCachedWords || state.paragraphStarts != promptCachedParagraphs
 
+        if displayMode != .teleprompter { setScrimStops(Self.prompterScrimStops) }
         displayMode = visible ? .teleprompter : .none
         isShowingListeningDot = false
         teleprompter = state
-        lines = visibleRuns
         self.status = status
 
         if hasScript {
-            let snap = wasHidden || scriptChanged || !hasTapePosition
-            rebuildTapeLayout(snap: snap)
+            rebuildPromptLayout(snap: wasHidden || scriptChanged || !hasPromptPosition)
         } else {
-            tapeWords = []
-            tapeCachedWords = []
-            hasTapePosition = false
+            promptLines = []
+            wordLine = []
+            promptCachedWords = []
+            lines = []
+            hasPromptPosition = false
         }
+        layoutScrim()
 
         needsDisplay = true
         animateVisibility(visible: visible, scrimOpacity: visible ? 1.0 : 0.0, fadeOutDuration: 0.35)
@@ -273,12 +463,19 @@ final class SpeechOverlayView: NSView {
         status = nil
         teleprompter = nil
         isShowingListeningDot = false
-        hasTapePosition = false
+        hasPromptPosition = false
         wordBirths.removeAll()
         alphaValue = 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         scrim.opacity = 0
+        CATransaction.commit()
+    }
+
+    private func setScrimStops(_ stops: [NSNumber]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scrim.locations = stops
         CATransaction.commit()
     }
 
@@ -302,69 +499,99 @@ final class SpeechOverlayView: NSView {
         CATransaction.commit()
     }
 
-    // MARK: - Magnetic tape layout & spring physics
+    // MARK: - Teleprompter layout & spring physics
 
-    private func rebuildTapeLayout(snap: Bool) {
+    private func rebuildPromptLayout(snap: Bool) {
         guard let state = teleprompter, !state.words.isEmpty else { return }
-        let fSize = fontSize
-        if state.words != tapeCachedWords || state.paragraphStarts != tapeCachedParagraphs || abs(fSize - tapeCachedFontSize) > 0.1 {
-            tapeCachedWords = state.words
-            tapeCachedParagraphs = state.paragraphStarts
-            tapeCachedFontSize = fSize
+        let size = fontSize
+        let column = columnWidth
+        if state.words != promptCachedWords || state.paragraphStarts != promptCachedParagraphs
+            || abs(size - promptCachedFontSize) > 0.1 || abs(column - promptCachedColumn) > 0.5 {
+            promptCachedWords = state.words
+            promptCachedParagraphs = state.paragraphStarts
+            promptCachedFontSize = size
+            promptCachedColumn = column
 
-            let gap = max(10, (spaceWidth * 1.75).rounded())
-            let paraGap = max(22, (spaceWidth * 3.4).rounded())
-            var built: [TapeWord] = []
-            built.reserveCapacity(state.words.count)
-            var cursorX: CGFloat = 0
-            for (i, word) in state.words.enumerated() {
-                let isPara = i > 0 && state.paragraphStarts.contains(i)
-                if i > 0 {
-                    cursorX += isPara ? paraGap : gap
+            let widths = state.words.map { width(of: $0) }
+            let space = spaceWidth
+            let rowH = rowHeight
+            let ranges = PhraseWrap.lines(words: state.words, widths: widths, space: space, maxWidth: column, paragraphStarts: state.paragraphStarts)
+            var built: [PromptLine] = []
+            built.reserveCapacity(ranges.count)
+            var owner = [Int](repeating: 0, count: state.words.count)
+            var y: CGFloat = 0
+            for (index, range) in ranges.enumerated() {
+                // A paragraph break is a breath: a little air before the next row.
+                if index > 0 && state.paragraphStarts.contains(range.lowerBound) { y += (rowH * 0.42).rounded() }
+                var natural: CGFloat = 0
+                for i in range { natural += widths[i] + (i > range.lowerBound ? space : 0) }
+                let scale = natural > column ? column / natural : 1
+                var xs: [CGFloat] = []
+                var x: CGFloat = 0
+                for i in range {
+                    xs.append(x)
+                    x += (widths[i] + space) * scale
+                    owner[i] = index
                 }
-                let w = width(of: word, isFinal: false)
-                built.append(TapeWord(x: cursorX, width: w, center: cursorX + w * 0.5, paragraphBreak: isPara))
-                cursorX += w
+                built.append(PromptLine(range: range, xs: xs, width: min(column, natural * scale), y: y, scale: scale))
+                y += rowH
             }
-            tapeWords = built
+            promptLines = built
+            wordLine = owner
         }
 
-        guard !tapeWords.isEmpty else { return }
-        if state.isComplete {
-            let last = tapeWords[tapeWords.count - 1]
-            targetTapeOffset = last.center + 54
-            targetCapsuleWidth = 0
-            targetCompletion = 1
-        } else {
-            let idx = min(max(0, state.nextWord), tapeWords.count - 1)
-            let active = tapeWords[idx]
-            targetTapeOffset = active.center
-            let activeW = width(of: state.words[idx], with: activeWordFont)
-            let maxCap = max(40, bounds.width - 2 * sideInset - 12)
-            targetCapsuleWidth = min(maxCap, activeW + 14)
-            targetCompletion = 0
-        }
+        guard !promptLines.isEmpty else { return }
+        let lastWord = state.words.count - 1
+        let index = state.isComplete ? lastWord : min(max(0, state.nextWord), lastWord)
+        let lineIndex = wordLine[index]
+        let line = promptLines[lineIndex]
+        targetScroll = line.y
+        targetSpoken = CGFloat(state.isComplete ? state.words.count : index)
+        targetCompletion = state.isComplete ? 1 : 0
         targetProgress = state.progress
+        targetDim = state.isPaused ? 1 : 0
+        targetMarkerX = ((column - line.width) * 0.5).rounded() + line.xs[index - line.range.lowerBound]
+        targetMarkerWidth = width(of: state.words[index]) * line.scale
 
-        if snap || !hasTapePosition {
-            currentTapeOffset = targetTapeOffset
-            tapeVelocity = 0
-            currentCapsuleWidth = targetCapsuleWidth
-            capsuleVelocity = 0
+        if snap || !hasPromptPosition {
+            currentScroll = targetScroll
+            scrollVelocity = 0
+            currentSpoken = targetSpoken
             currentProgress = targetProgress
             completionProgress = targetCompletion
-            hasTapePosition = true
+            currentDim = targetDim
+            hasPromptPosition = true
+            markerLine = -1
+        }
+        // The marker glides along its own row and jumps between rows; the scroll carries the eye.
+        if markerLine != lineIndex {
+            markerLine = lineIndex
+            currentMarkerX = targetMarkerX
+            currentMarkerWidth = targetMarkerWidth
+            markerXVelocity = 0
+            markerWidthVelocity = 0
+        }
+
+        // The rows on screen, for checks and accessibility.
+        lines = promptLines[lineIndex..<min(promptLines.count, lineIndex + 3)].map { row in
+            row.range.map { i in
+                let isCursor = !state.isComplete && i == state.nextWord
+                return Run(text: state.words[i], alpha: i < state.nextWord ? 0.36 : (isCursor ? 1.0 : 0.9), cursor: isCursor)
+            }
         }
     }
 
     private func needsAnimationTick(now: CFTimeInterval) -> Bool {
         guard !isHidden, alphaValue > 0.001 || displayMode != .none else { return false }
         if isShowingListeningDot { return true }
-        if displayMode == .teleprompter && hasTapePosition {
-            if abs(currentTapeOffset - targetTapeOffset) > 0.25 || abs(tapeVelocity) > 0.5 { return true }
-            if abs(currentCapsuleWidth - targetCapsuleWidth) > 0.25 || abs(capsuleVelocity) > 0.5 { return true }
+        if displayMode == .teleprompter && hasPromptPosition {
+            if abs(currentScroll - targetScroll) > 0.25 || abs(scrollVelocity) > 0.5 { return true }
+            if abs(currentMarkerX - targetMarkerX) > 0.25 || abs(markerXVelocity) > 0.5 { return true }
+            if abs(currentMarkerWidth - targetMarkerWidth) > 0.25 || abs(markerWidthVelocity) > 0.5 { return true }
+            if abs(currentSpoken - targetSpoken) > 0.01 { return true }
             if abs(currentProgress - targetProgress) > 0.001 { return true }
             if abs(completionProgress - targetCompletion) > 0.005 { return true }
+            if abs(currentDim - targetDim) > 0.005 { return true }
         }
         if displayMode == .captions {
             for birth in wordBirths.values where (now - birth) < 0.18 {
@@ -400,25 +627,26 @@ final class SpeechOverlayView: NSView {
         let dt = CGFloat(min(1.0 / 20.0, max(1.0 / 120.0, now - lastTick)))
         lastTick = now
 
-        if displayMode == .teleprompter && hasTapePosition {
-            // Critically damped spring: rapid magnetic lock, zero overshoot.
-            let omega: CGFloat = 16.5
-            stepCriticallyDamped(value: &currentTapeOffset, velocity: &tapeVelocity, target: targetTapeOffset, omega: omega, dt: dt)
-            stepCriticallyDamped(value: &currentCapsuleWidth, velocity: &capsuleVelocity, target: targetCapsuleWidth, omega: 18.0, dt: dt)
-
-            let progLerp = min(1, dt * 12)
-            currentProgress += (targetProgress - currentProgress) * progLerp
-            if abs(currentProgress - targetProgress) < 0.001 { currentProgress = targetProgress }
-
-            let compLerp = min(1, dt * 9)
-            completionProgress += (targetCompletion - completionProgress) * compLerp
-            if abs(completionProgress - targetCompletion) < 0.005 { completionProgress = targetCompletion }
+        if displayMode == .teleprompter && hasPromptPosition {
+            // Critically damped: the row glides up and settles with no overshoot.
+            stepCriticallyDamped(value: &currentScroll, velocity: &scrollVelocity, target: targetScroll, omega: 13, dt: dt)
+            stepCriticallyDamped(value: &currentMarkerX, velocity: &markerXVelocity, target: targetMarkerX, omega: 22, dt: dt)
+            stepCriticallyDamped(value: &currentMarkerWidth, velocity: &markerWidthVelocity, target: targetMarkerWidth, omega: 22, dt: dt)
+            ease(&currentSpoken, to: targetSpoken, rate: 14, snap: 0.01, dt: dt)
+            ease(&currentProgress, to: targetProgress, rate: 12, snap: 0.001, dt: dt)
+            ease(&completionProgress, to: targetCompletion, rate: 9, snap: 0.005, dt: dt)
+            ease(&currentDim, to: targetDim, rate: 10, snap: 0.005, dt: dt)
         }
 
         needsDisplay = true
         if !needsAnimationTick(now: now) {
             stopAnimationLoop()
         }
+    }
+
+    private func ease(_ value: inout CGFloat, to target: CGFloat, rate: CGFloat, snap: CGFloat, dt: CGFloat) {
+        value += (target - value) * min(1, dt * rate)
+        if abs(value - target) < snap { value = target }
     }
 
     private func stepCriticallyDamped(value: inout CGFloat, velocity: inout CGFloat, target: CGFloat, omega: CGFloat, dt: CGFloat) {
@@ -455,234 +683,131 @@ final class SpeechOverlayView: NSView {
         }
     }
 
+    /// Brightness of unspoken text by row: the row being read is brightest, the rows after it step down.
+    private func rowAlpha(_ row: CGFloat) -> CGFloat {
+        if row <= 0 { return 0.97 }
+        if row <= 1 { return 0.97 - 0.21 * row }
+        if row <= 2 { return 0.76 - 0.24 * (row - 1) }
+        return max(0.24, 0.52 - 0.2 * (row - 2))
+    }
+
     private func drawTeleprompter(ctx: CGContext) {
-        guard let state = teleprompter else {
-            if let status { drawStatus(status, y: 18) }
-            return
-        }
-
-        // 1. Ultra-thin 2pt progress hairline pinned along the top edge.
-        if !state.words.isEmpty {
-            let trackRect = CGRect(x: 0, y: 0, width: bounds.width, height: 2)
-            NSColor.white.withAlphaComponent(0.11).setFill()
-            NSBezierPath(rect: trackRect).fill()
-
-            let fillW = max(0, min(bounds.width, bounds.width * currentProgress))
-            if fillW > 0.5 {
-                ctx.saveGState()
-                let fillPath = CGPath(roundedRect: CGRect(x: 0, y: 0, width: fillW, height: 2), cornerWidth: 1, cornerHeight: 1, transform: nil)
-                ctx.addPath(fillPath)
-                ctx.clip()
-                let colors = [
-                    Self.goldAccent.withAlphaComponent(0.78).cgColor,
-                    Self.goldWarmLight.withAlphaComponent(0.96).cgColor
-                ] as CFArray
-                if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
-                    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: fillW, y: 0), options: [])
-                }
-                ctx.restoreGState()
+        let column = columnRect
+        let rowH = rowHeight
+        guard let state = teleprompter, !state.words.isEmpty, !promptLines.isEmpty else {
+            if let status {
+                drawStatus(status, y: style == .island ? (column.minY + (column.height - 18) * 0.5).rounded() : 18)
             }
-        }
-
-        if state.words.isEmpty {
-            if let status { drawStatus(status, y: 18) }
             return
         }
 
-        let safeLeft = sideInset
-        let safeRight = bounds.width - sideInset
-        let stageWidth = max(120, safeRight - safeLeft)
-        let midX = bounds.midX
-        let f = activeWordFont
-        let lineHeight = ceil(f.ascender - f.descender + 2)
-        let tapeY: CGFloat = 17
-        let capsuleAlpha = max(0, 1 - completionProgress)
+        let rows = promptRows
+        let finishing = state.isComplete || completionProgress > 0.02
+        // A status or the finish cue takes over a row; the script stops above it.
+        let footerRow: CGFloat? = finishing ? 1 : (status != nil ? min(2, rows - 0.62) : nil)
+        let dim = 1 - 0.5 * currentDim
+        let shadow = style == .window ? makeShadow(alpha: 0.7, blur: 4.5) : nil
+        let active = state.isComplete ? -1 : state.nextWord
 
-        // 2. Luminous magnetic spotlight capsule anchored dead-center beneath the lens.
-        if capsuleAlpha > 0.01 && currentCapsuleWidth > 6 {
-            let capW = min(stageWidth - 8, currentCapsuleWidth)
-            let capH = lineHeight + 6
-            let capRect = NSRect(x: (midX - capW * 0.5).rounded(), y: tapeY - 2.5, width: capW.rounded(), height: capH)
-            let capPath = NSBezierPath(roundedRect: capRect, xRadius: 6.5, yRadius: 6.5)
-
-            // Soft dark contrast cushion so active word pops even over sunlit white or bright yellow.
-            NSColor.black.withAlphaComponent(0.24 * capsuleAlpha).setFill()
-            capPath.fill()
-
-            // Subtle warm luminous wash (ethereal studio glow, never a loud pill).
-            Self.goldWarmLight.withAlphaComponent(0.14 * capsuleAlpha).setFill()
-            capPath.fill()
-
-            // Whisper-thin translucent rim.
-            Self.goldWarmLight.withAlphaComponent(0.16 * capsuleAlpha).setStroke()
-            capPath.lineWidth = 0.5
-            capPath.stroke()
-
-            // Crisp warm-gold focal bar beneath the centered active word.
-            let barW = max(14, capW - 12)
-            let barRect = NSRect(x: (midX - barW * 0.5).rounded(), y: capRect.maxY - 2, width: barW.rounded(), height: 2.25)
-            Self.goldAccent.withAlphaComponent(0.96 * capsuleAlpha).setFill()
-            NSBezierPath(roundedRect: barRect, xRadius: 1.125, yRadius: 1.125).fill()
-        }
-
-        // 3. Feathered magnetic horizontal tape (clipped strictly inside [safeLeft, safeRight]).
-        let featherW = min(64, stageWidth * 0.21)
-        let layerRect = CGRect(x: safeLeft, y: tapeY - 8, width: stageWidth, height: lineHeight + 22)
-
+        // Rows scroll up through a clip that reaches the top edge and feathers out at the bottom.
+        let clip = CGRect(x: 0, y: 0, width: bounds.width, height: column.maxY)
         ctx.saveGState()
-        ctx.clip(to: layerRect)
-        ctx.beginTransparencyLayer(in: layerRect, auxiliaryInfo: nil)
+        ctx.clip(to: clip)
+        ctx.beginTransparencyLayer(in: clip, auxiliaryInfo: nil)
 
-        let regularShadow = makeShadow(alpha: 0.66, blur: 4.0)
-        let activeShadow = makeShadow(alpha: 0.78, blur: 4.5)
-        let baseFont = mediumFont
-        let activeFont = activeWordFont
-        let activeBaselineOffset = (baseFont.ascender - activeFont.ascender) * 0.5
+        for (lineIndex, line) in promptLines.enumerated() {
+            let row = (line.y - currentScroll) / rowH
+            if row < -1.2 { continue }
+            if row > rows + 0.3 { break }
+            if let footerRow, row > footerRow - 0.55 { break }
 
-        for (i, item) in tapeWords.enumerated() {
-            let screenX = midX + item.x - currentTapeOffset
-            let screenMaxX = screenX + item.width
-            if screenMaxX < safeLeft - 24 { continue }
-            if screenX > safeRight + 24 { break }
+            // A word wider than the column shrinks to fit. Scaling the context keeps its spacing exact.
+            let lineFont = font
+            let textH = ceil(lineFont.ascender - lineFont.descender) * line.scale
+            let textY = column.minY + line.y - currentScroll + floor((rowH - textH) * 0.5)
+            let left = column.minX + ((column.width - line.width) * 0.5).rounded()
+            let ahead = rowAlpha(row)
+            // A finished row fades as it leaves through the top.
+            let leaving = row < 0 ? max(0, 1 + row * 1.6) : 1
 
-            // Subtle paragraph break cue in the breathing gap before a new paragraph.
-            if item.paragraphBreak {
-                let dotX = screenX - max(10, spaceWidth * 1.5)
-                if dotX > safeLeft && dotX < safeRight {
-                    let dotRect = NSRect(x: dotX - 1.5, y: tapeY + lineHeight * 0.44, width: 3, height: 3)
-                    NSColor.white.withAlphaComponent(0.32).setFill()
-                    NSBezierPath(ovalIn: dotRect).fill()
-                }
+            ctx.saveGState()
+            ctx.translateBy(x: left, y: textY)
+            ctx.scaleBy(x: line.scale, y: line.scale)
+            for (offset, i) in line.range.enumerated() {
+                let spoken = min(1, max(0, currentSpoken - CGFloat(i)))
+                var alpha = i == active ? 1 : ahead + (0.36 - ahead) * spoken
+                alpha *= leaving * dim
+                if alpha < 0.01 { continue }
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: lineFont,
+                    .foregroundColor: NSColor.white.withAlphaComponent(alpha),
+                    .kern: -0.01 * fontSize
+                ]
+                if let shadow { attrs[.shadow] = shadow }
+                (state.words[i] as NSString).draw(at: NSPoint(x: line.xs[offset] / line.scale, y: 0), withAttributes: attrs)
             }
+            ctx.restoreGState()
 
-            let isActive = !state.isComplete && i == state.nextWord
-            let wordAlpha: CGFloat
-            let drawFont: NSFont
-            let drawShadow: NSShadow
-            let drawX: CGFloat
-            let drawY: CGFloat
-
-            if isActive {
-                wordAlpha = 1.0
-                drawFont = activeFont
-                drawShadow = activeShadow
-                let activeW = width(of: state.words[i], with: activeFont)
-                // Keep active word optically centered on its slot.
-                drawX = (midX + item.center - currentTapeOffset - activeW * 0.5)
-                drawY = tapeY + activeBaselineOffset
-            } else if i < state.nextWord {
-                wordAlpha = state.isComplete ? 0.30 : 0.36
-                drawFont = baseFont
-                drawShadow = regularShadow
-                drawX = screenX
-                drawY = tapeY
-            } else {
-                let ahead = i - state.nextWord
-                wordAlpha = ahead == 1 ? 0.88 : (ahead == 2 ? 0.80 : 0.70)
-                drawFont = baseFont
-                drawShadow = regularShadow
-                drawX = screenX
-                drawY = tapeY
+            // A thin gold rule under the word to say: where to land when the eyes come back from the lens.
+            if lineIndex == markerLine && active >= 0 && currentMarkerWidth > 2 {
+                let rule = NSRect(x: column.minX + currentMarkerX, y: textY + textH - 1, width: currentMarkerWidth, height: 2)
+                let color = currentDim > 0.5 ? NSColor.white.withAlphaComponent(0.4) : Self.goldAccent.withAlphaComponent(0.95)
+                color.withAlphaComponent(color.alphaComponent * leaving * (1 - completionProgress)).setFill()
+                NSBezierPath(roundedRect: rule, xRadius: 1, yRadius: 1).fill()
             }
-
-            (state.words[i] as NSString).draw(at: NSPoint(x: drawX, y: drawY), withAttributes: [
-                .font: drawFont,
-                .foregroundColor: NSColor.white.withAlphaComponent(wordAlpha),
-                .shadow: drawShadow,
-                .kern: -0.01 * fontSize
-            ])
         }
 
-        // Smooth horizontal edge feather so words dissolve cleanly into the video and never collide with traffic lights.
         ctx.setBlendMode(.destinationIn)
-        let ratio = min(0.28, max(0.14, featherW / stageWidth))
-        let maskLocations: [CGFloat] = [0, ratio, 1 - ratio, 1]
-        let maskColors = [
-            NSColor.clear.cgColor,
-            NSColor.white.cgColor,
-            NSColor.white.cgColor,
-            NSColor.clear.cgColor
-        ] as CFArray
-        if let maskGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: maskColors, locations: maskLocations) {
-            ctx.drawLinearGradient(maskGrad, start: CGPoint(x: safeLeft, y: 0), end: CGPoint(x: safeRight, y: 0), options: [])
+        let feather = rowH * (style == .island ? 0.62 : 0.5)
+        let maskColors = [NSColor.white.cgColor, NSColor.clear.cgColor] as CFArray
+        if let mask = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: maskColors, locations: [0, 1]) {
+            ctx.drawLinearGradient(mask, start: CGPoint(x: 0, y: column.maxY - feather), end: CGPoint(x: 0, y: column.maxY),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
         }
         ctx.setBlendMode(.normal)
         ctx.endTransparencyLayer()
         ctx.restoreGState()
 
-        // 4. Below the magnetic tape: completion flourish OR quiet whisper-preview of the next phrase.
-        let subY = tapeY + lineHeight + 13
-        if let status, !state.isComplete {
-            drawStatus(status, y: subY)
-        } else if state.isComplete || completionProgress > 0.02 {
-            drawCompletionCue(y: subY, alpha: max(completionProgress, state.isComplete ? 1 : 0))
-        } else if let preview = whisperPreviewText(state: state, midX: midX, safeRight: safeRight, featherW: featherW, maxWidth: min(stageWidth * 0.88, 520)) {
-            let shadow = makeShadow(alpha: 0.62, blur: 3.0)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: whisperFont,
-                .foregroundColor: NSColor.white.withAlphaComponent(0.60),
-                .shadow: shadow
-            ]
-            let size = (preview as NSString).size(withAttributes: attrs)
-            let w = min(size.width, stageWidth)
-            (preview as NSString).draw(
-                with: NSRect(x: ((bounds.width - w) * 0.5).rounded(), y: subY, width: w, height: ceil(whisperFont.ascender - whisperFont.descender + 4)),
-                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                attributes: attrs
-            )
-        }
-    }
-
-    /// Computes a short, non-redundant upcoming phrase preview starting just beyond the clearly visible tape edge.
-    private func whisperPreviewText(state: TeleprompterState, midX: CGFloat, safeRight: CGFloat, featherW: CGFloat, maxWidth: CGFloat) -> String? {
-        guard !state.isComplete, state.nextWord + 1 < tapeWords.count else { return nil }
-        let clearRight = safeRight - featherW * 0.35
-        var startIdx: Int?
-        for i in (state.nextWord + 1)..<tapeWords.count {
-            let wordCenter = midX + tapeWords[i].center - currentTapeOffset
-            if wordCenter > clearRight {
-                startIdx = i
-                break
+        if let footerRow {
+            let y = (column.minY + footerRow * rowH + max(0, (min(rowH, column.maxY - column.minY - footerRow * rowH) - 17) * 0.5)).rounded()
+            if finishing {
+                drawCompletionCue(y: y, alpha: max(completionProgress, state.isComplete ? 1 : 0))
+            } else if let status {
+                drawStatus(status, y: y)
             }
         }
-        guard let first = startIdx, first < state.words.count else { return nil }
-        let attrs: [NSAttributedString.Key: Any] = [.font: whisperFont]
-        let ellipsisW = ceil(("…" as NSString).size(withAttributes: attrs).width)
-        var picked: [String] = []
-        var usedW: CGFloat = 0
-        let sp = ceil((" " as NSString).size(withAttributes: attrs).width)
-        var i = first
-        while i < state.words.count && picked.count < 10 {
-            // Stop cleanly before a second paragraph jump inside the whisper line.
-            if i > first && state.paragraphStarts.contains(i) { break }
-            let word = state.words[i]
-            let w = ceil((word as NSString).size(withAttributes: attrs).width)
-            let nextW = usedW + (picked.isEmpty ? 0 : sp) + w
-            let hasMore = i + 1 < state.words.count
-            if !picked.isEmpty && nextW + (hasMore ? ellipsisW : 0) > maxWidth { break }
-            picked.append(word)
-            usedW = nextW
-            i += 1
+
+        // How much script is left. On the island it runs along the floor; over video it stays short so it never reads as a rule.
+        let trackWidth = style == .island ? column.width : min(column.width, 112)
+        let track = NSRect(x: (column.midX - trackWidth * 0.5).rounded(), y: column.maxY + (style == .island ? 3 : 5), width: trackWidth, height: 2)
+        // Over video the bar bows out once "Done" says the same thing.
+        let barAlpha = style == .island ? 1 : 1 - completionProgress
+        NSColor.white.withAlphaComponent(0.13 * barAlpha).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 1, yRadius: 1).fill()
+        let filled = (track.width * min(1, max(0, currentProgress))).rounded()
+        if filled >= 2 {
+            Self.goldAccent.withAlphaComponent(0.9 * dim * barAlpha).setFill()
+            NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: filled, height: 2), xRadius: 1, yRadius: 1).fill()
         }
-        guard !picked.isEmpty else { return nil }
-        let suffix = i < state.words.count ? " …" : ""
-        return picked.joined(separator: " ") + suffix
     }
 
     private func drawCompletionCue(y: CGFloat, alpha: CGFloat) {
-        let shadow = makeShadow(alpha: 0.68, blur: 3.5)
-        let primaryAttrs: [NSAttributedString.Key: Any] = [
+        let shadow = style == .window ? makeShadow(alpha: 0.68, blur: 3.5) : nil
+        var primaryAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.94 * alpha),
-            .shadow: shadow
+            .foregroundColor: NSColor.white.withAlphaComponent(0.94 * alpha)
         ]
-        let secondaryAttrs: [NSAttributedString.Key: Any] = [
+        var secondaryAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.72 * alpha),
-            .shadow: shadow
+            .foregroundColor: NSColor.white.withAlphaComponent(0.72 * alpha)
         ]
+        if let shadow {
+            primaryAttrs[.shadow] = shadow
+            secondaryAttrs[.shadow] = shadow
+        }
         let doneStr = "Done"
-        let hintStr = " · R to restart"
+        // R only reaches the app while its window has focus, so the island leaves the hint out.
+        let hintStr = style == .window ? " · R to restart" : ""
         let doneSize = (doneStr as NSString).size(withAttributes: primaryAttrs)
         let hintSize = (hintStr as NSString).size(withAttributes: secondaryAttrs)
         let dotDiameter: CGFloat = 6
@@ -766,13 +891,13 @@ final class SpeechOverlayView: NSView {
     }
 
     private func drawStatus(_ text: String, y: CGFloat) {
-        let attrs: [NSAttributedString.Key: Any] = [
+        var attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.78),
-            .shadow: makeShadow(alpha: 0.65, blur: 3.5)
+            .foregroundColor: NSColor.white.withAlphaComponent(0.78)
         ]
+        if style == .window { attrs[.shadow] = makeShadow(alpha: 0.65, blur: 3.5) }
         let size = (text as NSString).size(withAttributes: attrs)
-        let w = min(size.width, textWidth)
+        let w = min(size.width, style == .island ? columnWidth : textWidth)
         (text as NSString).draw(
             with: NSRect(x: ((bounds.width - w) * 0.5).rounded(), y: y, width: w, height: 20),
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
@@ -783,7 +908,9 @@ final class SpeechOverlayView: NSView {
 
 /// Owns the speech engine while an overlay is on and turns its events into overlay lines.
 final class SpeechOverlayController {
-    let view = SpeechOverlayView(frame: .zero)
+    let view = SpeechOverlayView(style: .window)
+    /// The same teleprompter for the panel pinned to the top of the screen.
+    let islandView = SpeechOverlayView(style: .island)
     private let recorder: Recorder
     private let settings: AppSettings
     private var engine: SpeechEngine?
@@ -792,6 +919,9 @@ final class SpeechOverlayController {
     private(set) var mode: OverlayMode
     private(set) var aligner: ScriptAligner
     private(set) var captions = CaptionBuffer()
+    private(set) var isPinned: Bool
+    /// Paused: the script holds its place while you talk off-script.
+    private(set) var isPaused = false
     private var fade: DispatchWorkItem?
     private var shownLine = -1
     private var droppedCaptionWords = 0
@@ -804,24 +934,32 @@ final class SpeechOverlayController {
     var engineEnabled = true
     /// Every engine event, for checks that need the whole transcript after captions roll up.
     var onEvent: (SpeechEvent) -> Void = { _ in }
+    /// Pause changed. The app updates the island's button.
+    var onPauseChange: () -> Void = {}
     var micAvailable = true {
         didSet { if oldValue != micAvailable { render() } }
     }
+
+    /// The teleprompter is up in the island, not in the window.
+    var showsIsland: Bool { mode == .teleprompter && isPinned }
 
     init(recorder: Recorder, settings: AppSettings) {
         self.recorder = recorder
         self.settings = settings
         mode = settings.overlayMode
+        isPinned = settings.teleprompterPinned
         aligner = ScriptAligner(script: settings.script)
         view.textSize = settings.overlayTextSize
+        islandView.textSize = settings.overlayTextSize
         view.isHidden = mode == .off
         view.onBoundsChange = { [weak self] in self?.render() }
     }
 
     func setTextSize(_ size: OverlayTextSize) {
-        guard settings.overlayTextSize != size || view.textSize != size else { return }
+        guard settings.overlayTextSize != size || view.textSize != size || islandView.textSize != size else { return }
         settings.overlayTextSize = size
         view.textSize = size
+        islandView.textSize = size
         render()
     }
 
@@ -832,9 +970,25 @@ final class SpeechOverlayController {
         captions.clear()
         droppedCaptionWords = 0
         shownLine = -1
+        isPaused = false
         view.hide()
+        islandView.hide()
         apply()
         refreshContextualStrings(force: true)
+    }
+
+    func setPinned(_ pinned: Bool) {
+        guard pinned != isPinned else { return }
+        isPinned = pinned
+        settings.teleprompterPinned = pinned
+        render()
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard mode == .teleprompter, paused != isPaused else { return }
+        isPaused = paused
+        render()
+        onPauseChange()
     }
 
     /// Starts or stops the engine to match the mode. Off means no engine and no audio tap.
@@ -842,6 +996,7 @@ final class SpeechOverlayController {
         guard mode != .off else {
             stopEngine()
             view.hide()
+            islandView.hide()
             view.isHidden = true
             return
         }
@@ -926,6 +1081,7 @@ final class SpeechOverlayController {
             fade = work
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.captionHold, execute: work)
         case .teleprompter:
+            guard !isPaused else { return }
             aligner.apply(event)
             refreshContextualStrings()
         }
@@ -944,10 +1100,15 @@ final class SpeechOverlayController {
         render()
     }
 
+    /// Back to the first word, listening again.
     func resetScript() {
         aligner.reset()
         refreshContextualStrings(force: true)
-        render()
+        if isPaused {
+            setPaused(false)
+        } else {
+            render()
+        }
     }
 
     func step(_ delta: Int) {
@@ -958,7 +1119,7 @@ final class SpeechOverlayController {
 
     // MARK: Rendering
 
-    private var statusText: String? {
+    private func statusText(island: Bool = false) -> String? {
         if !micAvailable { return "Microphone is off" }
         switch state {
         case .downloading(_, let detail)?: return detail
@@ -967,7 +1128,10 @@ final class SpeechOverlayController {
             return banner ?? "Starting speech…"
         default: break
         }
-        if mode == .teleprompter && aligner.isEmpty { return "Add a script to start  ·  ⌘E" }
+        if mode == .teleprompter {
+            if aligner.isEmpty { return island ? "Add a script" : "Add a script to start  ·  ⌘E" }
+            if isPaused && !aligner.isComplete { return island ? "Paused" : "Paused  ·  P to resume" }
+        }
         if let banner, !banner.isEmpty { return banner }
         return nil
     }
@@ -1008,7 +1172,7 @@ final class SpeechOverlayController {
         let first = lines.suffix(2).first?.lowerBound ?? 0
         view.showCaptions(
             runs,
-            status: statusText,
+            status: statusText(),
             listeningDot: isListening && micAvailable,
             transition: rolled || (first != shownLine && shownLine >= 0)
         )
@@ -1016,30 +1180,19 @@ final class SpeechOverlayController {
     }
 
     private func renderTeleprompter() {
-        let words = aligner.words
         let state = SpeechOverlayView.TeleprompterState(
-            words: words,
+            words: aligner.words,
             paragraphStarts: aligner.paragraphStarts,
             nextWord: aligner.nextWord,
-            isComplete: aligner.isComplete
+            isComplete: aligner.isComplete,
+            isPaused: isPaused
         )
-        guard !words.isEmpty else {
-            view.showTeleprompter(state, visibleRuns: [], status: statusText)
-            return
-        }
-        // Populate semantic runs around the active word for inspection and accessibility.
-        let next = aligner.nextWord
-        let start = max(0, min(next, words.count - 1) - 4)
-        let end = min(words.count, min(next, words.count - 1) + 7)
-        let runs: [[SpeechOverlayView.Run]] = [(start..<end).map { i in
-            let isCursor = !aligner.isComplete && i == next
-            return SpeechOverlayView.Run(
-                text: words[i],
-                alpha: i < next ? 0.36 : (isCursor ? 1.0 : 0.80),
-                cursor: isCursor
-            )
-        }]
-        view.showTeleprompter(state, visibleRuns: runs, status: statusText)
+        // Pinned, the script lives in the island and the window keeps a clean preview.
+        let island = showsIsland
+        let shown = island ? islandView : view
+        let other = island ? view : islandView
+        if other.teleprompter != nil || other.status != nil { other.hide() }
+        shown.showTeleprompter(state, status: statusText(island: island))
     }
 }
 
