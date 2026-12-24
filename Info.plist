@@ -5,11 +5,11 @@
 <key>CFBundleIdentifier</key><string>local.codetorso.Webcam</string>
 <key>CFBundleName</key><string>Webcam</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>2.0-beta</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>2.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSCameraUsageDescription</key><string>Show your webcam preview, take photos, and record video.</string>
-<key>NSMicrophoneUsageDescription</key><string>Include sound in your videos. Deny access to record silent video.</string>
+<key>NSMicrophoneUsageDescription</key><string>Record sound, show live captions, and follow your teleprompter script. You can still record silent video without access.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Show live captions and follow your teleprompter script. Speech stays on this Mac.</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>Webcam</string>

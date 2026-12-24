@@ -14,7 +14,7 @@ ensure_sherpa_libs() {
   fi
   mkdir -p "$SHERPA_LIB"
   local tmp=$(mktemp -d "$PWD/.cache/.dl.XXXXXX")
-  trap "rm -rf '$tmp'" RETURN
+  trap "rm -rf '$tmp'" EXIT
   curl -fL --retry 3 -o "$tmp/$SHERPA_TAR" "$SHERPA_URL"
   local got=$(shasum -a 256 "$tmp/$SHERPA_TAR" | awk '{print $1}')
   [[ "$got" == "$SHERPA_SHA" ]] || { echo "SHA-256 mismatch for $SHERPA_TAR" >&2; exit 1; }

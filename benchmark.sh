@@ -18,7 +18,7 @@ jq -e 'any(.streams[]; .codec_type == "video" and .width == 1920 and .height == 
 for variant in original current; do
   recorder=Recorder.swift
   if [[ $variant == original ]]; then recorder="$work/Original.swift"; fi
-  nice -n 12 swiftc -j 1 -suppress-warnings -D CHECK -target arm64-apple-macos14 "$recorder" Benchmark.swift -o "$work/replay"
+  nice -n 12 swiftc -j 1 -suppress-warnings -D CHECK -target arm64-apple-macos14 "$recorder" Settings.swift Benchmark.swift -o "$work/replay"
   nice -n 12 "$work/replay" "$input" "$work/$variant"
   outputs=("$work/$variant"/*.mp4)
   [[ ${#outputs} == 1 ]]

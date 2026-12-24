@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 
 enum WebcamCLI {
-    static let version = "2.0-beta"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
 
     static func shouldRun(arguments: [String]) -> Bool {
         guard arguments.count >= 2 else { return false }
@@ -40,6 +40,7 @@ enum WebcamCLI {
         webcam \(version) — minimal macOS camera & video recorder CLI
 
         USAGE:
+          webcam --help | --version
           webcam devices [--json]
           webcam photo [--camera <name|id>] [--warmup <sec>] [--out <path>] [--json]
           webcam record [--duration <sec>] [--quality small|balanced|high|original\(av1Note)]

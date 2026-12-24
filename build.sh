@@ -14,7 +14,7 @@ ensure_sherpa_libs() {
   fi
   mkdir -p "$SHERPA_LIB"
   local tmp=$(mktemp -d "$PWD/.cache/.dl.XXXXXX")
-  trap "rm -rf '$tmp'" RETURN
+  trap "rm -rf '$tmp'" EXIT
   echo "Downloading sherpa-onnx v${SHERPA_VER} arm64 libraries..."
   curl -fL --retry 3 -o "$tmp/$SHERPA_TAR" "$SHERPA_URL"
   local got=$(shasum -a 256 "$tmp/$SHERPA_TAR" | awk '{print $1}')
@@ -45,6 +45,7 @@ swiftc -j 1 -swift-version 5 -target arm64-apple-macos14 -Osize -whole-module-op
   -import-objc-header third_party/sherpa-onnx/c-api.h \
   -L "$SHERPA_LIB" -lsherpa-onnx-c-api \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist \
   main.swift Settings.swift Recorder.swift Shrinker.swift CLI.swift \
   ScriptAligner.swift AudioConditioner.swift SherpaBackend.swift SpeechEngine.swift SpeechOverlay.swift PrompterPanel.swift \
   -o "$app/Contents/MacOS/Webcam"
@@ -63,6 +64,10 @@ codesign --force --sign - --identifier local.codetorso.Webcam "$app"
 codesign --verify --deep --strict "$app"
 
 if [[ -n "$ZIP_OUT" ]]; then
+  # A symlinked CLI reads the embedded plist, outside the app bundle.
+  ln -s "$app/Contents/MacOS/Webcam" "$work/webcam"
+  version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
+  [[ $("$work/webcam" --version) == "webcam $version" ]] || { echo "CLI version mismatch" >&2; exit 1; }
   ditto -c -k --sequesterRsrc --keepParent "$app" "$ZIP_OUT"
   ls -lh "$ZIP_OUT"
   shasum -a 256 "$ZIP_OUT"
